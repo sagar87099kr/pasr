@@ -513,7 +513,8 @@ router.get("/shops/:id", wrapAsync(async (req, res) => {
             totalRequestedPayout,
             totalDueToPasr,
             SHOP_CATEGORIES,
-            seo
+            seo,
+            hideNavbar: true
         });
     } else {
         const isApniDukan = shop._id.toString() === '6ab128a35020dce6540c1cd9' || (shop.shopName && shop.shopName.toLowerCase().includes('apni dukan'));
@@ -561,7 +562,8 @@ router.get("/shops/:id", wrapAsync(async (req, res) => {
             totalRequestedPayout: 0,
             totalDueToPasr: 0,
             SHOP_CATEGORIES,
-            seo
+            seo,
+            hideNavbar: true
         });
     }
 }));
@@ -914,6 +916,50 @@ router.delete("/shops/:id/upi", isLogedin, isShopOwner, wrapAsync(async (req, re
         req.flash("success", "UPI Scanner removed");
     } else {
         req.flash("error", "No UPI Scanner to remove");
+    }
+    res.redirect(`/shops/${id}`);
+}));
+
+// Upload shop advertisement banners (Max 10)
+router.post("/shops/:id/banners", isLogedin, isShopOwner, upload.array("banners", 10), wrapAsync(async (req, res) => {
+    const { id } = req.params;
+    const shop = await Shop.findById(id);
+    if (!shop) return res.status(404).json({ success: false, message: "Shop not found" });
+
+    shop.shopImage = Array.isArray(shop.shopImage) ? shop.shopImage : [];
+    if (req.files && req.files.length) {
+        for (let file of req.files) {
+            if (shop.shopImage.length >= 10) break;
+            shop.shopImage.push({ url: file.path, filename: file.filename });
+        }
+        await shop.save();
+        req.flash("success", "Banners uploaded successfully");
+    } else {
+        req.flash("error", "No images selected");
+    }
+    if (req.xhr || req.headers.accept?.includes('application/json')) {
+        return res.json({ success: true, banners: shop.shopImage });
+    }
+    res.redirect(`/shops/${id}`);
+}));
+
+// Delete a shop advertisement banner
+router.delete("/shops/:id/banners/:index", isLogedin, isShopOwner, wrapAsync(async (req, res) => {
+    const { id, index } = req.params;
+    const shop = await Shop.findById(id);
+    if (!shop) return res.status(404).json({ success: false, message: "Shop not found" });
+
+    const idx = parseInt(index);
+    if (shop.shopImage && shop.shopImage[idx]) {
+        const removed = shop.shopImage.splice(idx, 1);
+        if (removed[0] && removed[0].filename) {
+            try { await cloudinary.uploader.destroy(removed[0].filename); } catch (e) {}
+        }
+        await shop.save();
+        req.flash("success", "Banner removed");
+    }
+    if (req.xhr || req.headers.accept?.includes('application/json')) {
+        return res.json({ success: true, banners: shop.shopImage });
     }
     res.redirect(`/shops/${id}`);
 }));

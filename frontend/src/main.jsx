@@ -42,3 +42,14 @@ if (serviceMount) {
   const lon = serviceMount.dataset.lon;
   root.render(<ServicePage isLoggedIn={isLoggedIn} initialLat={lat} initialLon={lon} />);
 }
+
+// Mount Shop Detail Storefront Page
+import ShopDetailPage from './pages/ShopDetailPage';
+const shopDetailMount = document.getElementById('react-shop-detail');
+if (shopDetailMount) {
+  const root = createRoot(shopDetailMount);
+  const shopId = shopDetailMount.dataset.shopId;
+  const isLoggedIn = shopDetailMount.dataset.isLoggedIn === 'true';
+  const isOwner = shopDetailMount.dataset.isOwner === 'true';
+  root.render(<ShopDetailPage shopId={shopId} isLoggedIn={isLoggedIn} isOwner={isOwner} />);
+}
