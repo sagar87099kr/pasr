@@ -94,7 +94,32 @@ const shopSchema = new Schema({
     isFarmer: { type: Boolean, default: false },
     aiCatalogCredits: { type: Number, default: 5 },
     totalAiCatalogsGenerated: { type: Number, default: 0 },
-    lastAiCreditRefillDate: { type: Date, default: Date.now }
+    lastAiCreditRefillDate: { type: Date, default: Date.now },
+    isVerified: { type: Boolean, default: false },
+    customCoinName: { type: String, trim: true, default: "" },
+    subscription: {
+        status: {
+            type: String,
+            enum: ['ACTIVE', 'INACTIVE', 'EXPIRED'],
+            default: 'INACTIVE'
+        },
+        plan: {
+            type: String,
+            default: 'FREE'
+        },
+        validUntil: {
+            type: Date,
+            default: null
+        },
+        paymentId: {
+            type: String,
+            default: null
+        },
+        subscribedAt: {
+            type: Date,
+            default: null
+        }
+    }
 });
 
 shopSchema.index({ geometry: '2dsphere' });

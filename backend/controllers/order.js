@@ -20,10 +20,10 @@ const getOrderSellerDetails = async (order) => {
     let shop = await Shop.findById(order.shopId).populate("owner");
     if (shop && shop.geometry && shop.geometry.coordinates) {
         return {
-            sellerId: shop.owner._id,
+            sellerId: shop.owner ? shop.owner._id : null,
             location: shop.geometry.coordinates,
             name: shop.shopName,
-            phone: shop.owner.username,
+            phone: shop.owner ? shop.owner.username : null,
             isShop: true
         };
     } else {
@@ -654,38 +654,42 @@ module.exports.getCustomerOrders = async (req, res, next) => {
         const limit = parseInt(req.query.limit) || 10;
         const skip = (page - 1) * limit;
 
-        // Auto-reconcile any pending prepaid orders for this customer in real-time
-        try {
-            const pendingPrepaid = await Order.find({
-                customerId: req.user._id,
-                paymentType: 'PREPAID',
-                orderStatus: 'PENDING_PAYMENT',
-                razorpayOrderId: { $exists: true, $ne: null }
-            });
+        // Auto-reconcile any pending prepaid orders in background so /my-orders responds instantly
+        if (process.env.RAZORPAY_KEY_ID && process.env.RAZORPAY_KEY_SECRET) {
+            setImmediate(async () => {
+                try {
+                    const pendingPrepaid = await Order.find({
+                        customerId: req.user._id,
+                        paymentType: 'PREPAID',
+                        orderStatus: 'PENDING_PAYMENT',
+                        razorpayOrderId: { $exists: true, $ne: null }
+                    });
 
-            if (pendingPrepaid.length > 0 && process.env.RAZORPAY_KEY_ID && process.env.RAZORPAY_KEY_SECRET) {
-                const Razorpay = require('razorpay');
-                const { confirmAndShareOrder } = require('./payment');
-                const rzp = new Razorpay({
-                    key_id: process.env.RAZORPAY_KEY_ID,
-                    key_secret: process.env.RAZORPAY_KEY_SECRET
-                });
+                    if (pendingPrepaid.length > 0) {
+                        const Razorpay = require('razorpay');
+                        const { confirmAndShareOrder } = require('./payment');
+                        const rzp = new Razorpay({
+                            key_id: process.env.RAZORPAY_KEY_ID,
+                            key_secret: process.env.RAZORPAY_KEY_SECRET
+                        });
 
-                for (const pendingOrd of pendingPrepaid) {
-                    try {
-                        const payments = await rzp.orders.fetchPayments(pendingOrd.razorpayOrderId);
-                        const captured = payments.items?.find(p => p.status === 'captured' || p.captured === true);
-                        if (captured) {
-                            console.log(`[myOrders] Auto-reconciled captured order ${pendingOrd.orderId}`);
-                            await confirmAndShareOrder(pendingOrd, captured.id, null, req);
+                        for (const pendingOrd of pendingPrepaid) {
+                            try {
+                                const payments = await rzp.orders.fetchPayments(pendingOrd.razorpayOrderId);
+                                const captured = payments.items?.find(p => p.status === 'captured' || p.captured === true);
+                                if (captured) {
+                                    console.log(`[myOrders] Auto-reconciled captured order ${pendingOrd.orderId}`);
+                                    await confirmAndShareOrder(pendingOrd, captured.id, null, req);
+                                }
+                            } catch (fetchErr) {
+                                console.error(`[myOrders] Reconcile error for ${pendingOrd.orderId}:`, fetchErr.message);
+                            }
                         }
-                    } catch (fetchErr) {
-                        console.error(`[myOrders] Reconcile error for ${pendingOrd.orderId}:`, fetchErr.message);
                     }
+                } catch (recErr) {
+                    console.error("[myOrders] Reconcile background error:", recErr);
                 }
-            }
-        } catch (recErr) {
-            console.error("[myOrders] Reconcile error:", recErr);
+            });
         }
 
         const orders = await Order.find({
@@ -1216,7 +1220,7 @@ module.exports.cancelOrder = async (req, res, next) => {
              const cancelCustomer = await Customer.findById(lockedOrder.customerId).select('username consecutiveCancellations');
              if (cancelCustomer && String(cancelCustomer.username) !== '7979082525') {
                  let updateQuery = { $inc: { consecutiveCancellations: 1 } };
-                 if ((cancelCustomer.consecutiveCancellations || 0) + 1 > 2) {
+                 if ((cancelCustomer.consecutiveCancellations || 0) + 1 > 3) {
                      updateQuery.$set = { mandatoryOnlineOrdersCount: 3 };
                      updateQuery.$inc.pendingPenalty = 25; // Apply ₹25 penalty
                  }

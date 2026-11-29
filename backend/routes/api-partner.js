@@ -11,7 +11,32 @@ const { normalizeItemName } = require("../utils/normalization");
 const Provider = require("../data/serviceproviders");
 const DeliveryPartner = require("../data/deliveryPartner");
 const Customer = require("../data/customers");
+const ScratchCardCampaign = require("../data/scratchCardCampaign");
+const ScratchCard = require("../data/scratchCard");
+const ShopCoinBalance = require("../data/shopCoinBalance");
+const CoinTransaction = require("../data/coinTransaction");
+const { upload, cloudinary } = require("../cloud_con");
 const orderBus = require("../events/eventBus");
+
+// Verification and Subscription Gate Checker
+function checkShopMarketingAccess(shop) {
+    const isVerified = Boolean(shop && (shop.verified || shop.isVerified));
+    const isSubscribed = Boolean(
+        shop &&
+        shop.subscription &&
+        shop.subscription.status === 'ACTIVE' &&
+        shop.subscription.validUntil &&
+        new Date(shop.subscription.validUntil) > new Date()
+    );
+    return {
+        isVerified,
+        isSubscribed,
+        canAccess: isVerified && isSubscribed,
+        lockReason: !isVerified 
+            ? 'VERIFICATION_REQUIRED' 
+            : (!isSubscribed ? 'SUBSCRIPTION_REQUIRED' : null)
+    };
+}
 
 // Middleware to verify JWT token
 const verifyToken = async (req, res, next) => {
@@ -521,7 +546,7 @@ router.get("/shop/products", verifyToken, async (req, res) => {
 // GET /api/shop/customers/lookup
 router.get("/shop/customers/lookup", verifyToken, async (req, res) => {
     try {
-        const { phone } = req.query;
+        const { phone, shopId } = req.query;
         if (!phone || String(phone).trim().length < 10) {
             return res.status(400).json({ success: false, message: "Valid 10-digit mobile number required" });
         }
@@ -529,18 +554,39 @@ router.get("/shop/customers/lookup", verifyToken, async (req, res) => {
         const cleanPhone = String(phone).trim().replace(/\D/g, '').slice(-10);
         const customer = await Customer.findOne({ username: Number(cleanPhone) }).select('name username address pincode geometry').lean();
 
-        if (!customer) {
-            return res.json({
-                success: true,
-                registered: false,
-                customer: null
-            });
-        }
-
         // Check if first order (for free delivery eligibility)
         const FreeDeliveryUsage = require("../data/freeDeliveryUsage.js");
         const alreadyUsedFirstOrder = await FreeDeliveryUsage.findOne({ mobile: cleanPhone });
         const isFirstOrder = !alreadyUsedFirstOrder;
+
+        // Fetch Shop-Specific Coin Balance (strict shop isolation)
+        let coinBalance = 0;
+        let coinName = "Shop Coins";
+        if (shopId) {
+            const targetShop = await Shop.findById(shopId).select('shopName customCoinName');
+            if (targetShop) {
+                coinName = targetShop.customCoinName || `${targetShop.shopName} Coins`;
+            }
+            const balanceRecord = await ShopCoinBalance.findOne({
+                customerPhone: cleanPhone,
+                shop: shopId
+            }).lean();
+            if (balanceRecord) {
+                coinBalance = balanceRecord.activeCoins || 0;
+                if (balanceRecord.coinName) coinName = balanceRecord.coinName;
+            }
+        }
+
+        if (!customer) {
+            return res.json({
+                success: true,
+                registered: false,
+                customer: null,
+                coinBalance,
+                coinName,
+                coinDiscountValue: Math.floor(coinBalance / 100)
+            });
+        }
 
         res.json({
             success: true,
@@ -553,7 +599,10 @@ router.get("/shop/customers/lookup", verifyToken, async (req, res) => {
                 pincode: customer.pincode || '',
                 geometry: customer.geometry || null,
                 isFirstOrder
-            }
+            },
+            coinBalance,
+            coinName,
+            coinDiscountValue: Math.floor(coinBalance / 100)
         });
     } catch (e) {
         res.status(500).json({ success: false, message: e.message });
@@ -697,7 +746,8 @@ router.post("/shop/billing", verifyToken, async (req, res) => {
             deliveryCharge = 0,
             distanceKm = 0,
             items, 
-            totalAmount 
+            totalAmount,
+            redeemCoins = 0
         } = req.body;
 
         if (!shopId || !items || items.length === 0) {
@@ -717,6 +767,9 @@ router.post("/shop/billing", verifyToken, async (req, res) => {
 
         const shop = await Shop.findOne({ _id: shopId, owner: req.user._id }).populate('bazaar');
         if (!shop) return res.status(403).json({ success: false, message: "Forbidden" });
+
+        // Lookup existing customer profile if exists
+        const customer = await Customer.findOne({ username: Number(cleanPhone) });
 
         // Verify and deduct stock
         let subtotal = 0;
@@ -744,9 +797,63 @@ router.post("/shop/billing", verifyToken, async (req, res) => {
             });
         }
 
+        // 1. Process Coin Redemption (Strict Shop Isolation: 100 coins = ₹1)
+        let coinDiscount = 0;
+        let actualCoinsDeducted = 0;
+        const requestedCoins = Math.max(0, parseInt(redeemCoins) || 0);
+
+        if (requestedCoins > 0) {
+            const balanceRecord = await ShopCoinBalance.findOne({
+                customerPhone: cleanPhone,
+                shop: shop._id
+            });
+
+            if (balanceRecord && balanceRecord.activeCoins > 0) {
+                const maxAvailableCoins = balanceRecord.activeCoins;
+                const coinsToUse = Math.min(requestedCoins, maxAvailableCoins);
+                const discountAmount = Math.floor(coinsToUse / 100); // 100 coins = ₹1
+
+                // Discount cannot exceed subtotal
+                coinDiscount = Math.min(discountAmount, subtotal);
+                actualCoinsDeducted = coinDiscount * 100;
+
+                if (actualCoinsDeducted > 0) {
+                    balanceRecord.activeCoins -= actualCoinsDeducted;
+                    balanceRecord.totalRedeemed = (balanceRecord.totalRedeemed || 0) + actualCoinsDeducted;
+                    balanceRecord.lastUpdated = new Date();
+                    await balanceRecord.save();
+
+                    // FIFO deduction across unexpired CREDIT_SCRATCH batches
+                    let remainingToDeduct = actualCoinsDeducted;
+                    const batches = await CoinTransaction.find({
+                        customerPhone: cleanPhone,
+                        shop: shop._id,
+                        type: 'CREDIT_SCRATCH',
+                        isExpired: false,
+                        remainingCoins: { $gt: 0 },
+                        expiresAt: { $gt: new Date() }
+                    }).sort({ createdAt: 1 });
+
+                    for (let batch of batches) {
+                        if (remainingToDeduct <= 0) break;
+                        const take = Math.min(batch.remainingCoins, remainingToDeduct);
+                        batch.remainingCoins -= take;
+                        remainingToDeduct -= take;
+                        await batch.save();
+                    }
+
+                    // Update campaign stats
+                    await ScratchCardCampaign.updateOne(
+                        { shop: shop._id },
+                        { $inc: { totalCoinsRedeemed: actualCoinsDeducted } }
+                    );
+                }
+            }
+        }
+
         const isHomeDelivery = deliveryType === "HOME_DELIVERY";
         const finalDeliveryCharge = isHomeDelivery ? Number(deliveryCharge || 0) : 0;
-        const finalTotal = subtotal + finalDeliveryCharge;
+        const finalTotal = Math.max(0, (subtotal - coinDiscount) + finalDeliveryCharge);
 
         // Create the POS / Home Delivery Order
         const newOrder = new Order({
@@ -768,20 +875,111 @@ router.post("/shop/billing", verifyToken, async (req, res) => {
             orderStatus: isHomeDelivery ? "PLACED" : "COMPLETED",
             selfDelivery: false,
             settlementStatus: "PENDING",
-            coinDiscount: 0
+            coinDiscount: coinDiscount
         });
 
         await newOrder.save();
+
+        // Log Coin Redemption Transaction if coins were used
+        if (actualCoinsDeducted > 0) {
+            await CoinTransaction.create({
+                customer: customer ? customer._id : null,
+                customerPhone: cleanPhone,
+                shop: shop._id,
+                type: 'DEBIT_REDEMPTION',
+                coins: actualCoinsDeducted,
+                coinName: shop.customCoinName || `${shop.shopName} Coins`,
+                order: newOrder._id,
+                description: `Redeemed ${actualCoinsDeducted} coins for ₹${coinDiscount} discount on bill ${newOrder.orderId}`
+            });
+        }
+
+        // 2. Auto Scratch Card Generation (Only for Verified & Subscribed Shops)
+        let generatedScratchCard = null;
+        const marketingAccess = checkShopMarketingAccess(shop);
+
+        if (marketingAccess.canAccess) {
+            const campaign = await ScratchCardCampaign.findOne({ shop: shop._id, isActive: true });
+            if (campaign && subtotal >= campaign.minBillAmount) {
+                // Secure server-side reward calculation
+                function calculateScratchReward(camp) {
+                    if (camp.rewardType === 'FIXED') {
+                        const coins = Math.max(0, camp.fixedCoins || 0);
+                        return { coins, isBetterLuck: coins <= 0 };
+                    }
+                    const tiers = camp.rewardTiers && camp.rewardTiers.length > 0 ? camp.rewardTiers : [
+                        { minCoins: 100, maxCoins: 500, probability: 60, isBetterLuck: false },
+                        { minCoins: 500, maxCoins: 1500, probability: 25, isBetterLuck: false },
+                        { minCoins: 1500, maxCoins: 3000, probability: 10, isBetterLuck: false },
+                        { minCoins: 0, maxCoins: 0, probability: 5, isBetterLuck: true }
+                    ];
+                    const totalP = tiers.reduce((s, t) => s + (Number(t.probability) || 0), 0);
+                    const rand = Math.random() * (totalP > 0 ? totalP : 100);
+                    let sum = 0;
+                    for (let t of tiers) {
+                        sum += Number(t.probability) || 0;
+                        if (rand <= sum) {
+                            if (t.isBetterLuck || t.maxCoins === 0) {
+                                return { coins: 0, isBetterLuck: true };
+                            }
+                            const min = Math.min(t.minCoins, t.maxCoins);
+                            const max = Math.max(t.minCoins, t.maxCoins);
+                            const coins = Math.floor(Math.random() * (max - min + 1)) + min;
+                            return { coins, isBetterLuck: false };
+                        }
+                    }
+                    return { coins: 100, isBetterLuck: false };
+                }
+
+                const reward = calculateScratchReward(campaign);
+                const cardValidityDays = campaign.cardValidityDays || 7;
+                const cardExpiresAt = new Date(Date.now() + cardValidityDays * 24 * 60 * 60 * 1000);
+                const cardId = `SC-${Date.now().toString().slice(-6)}-${Math.floor(Math.random() * 10000)}`;
+                const coinName = campaign.coinName || (shop.customCoinName || `${shop.shopName} Coins`);
+
+                const scratchCard = await ScratchCard.create({
+                    cardId,
+                    shop: shop._id,
+                    customer: customer ? customer._id : null,
+                    customerPhone: cleanPhone,
+                    order: newOrder._id,
+                    billNumber: newOrder.orderId,
+                    billAmount: subtotal,
+                    coinName,
+                    rewardCoins: reward.coins,
+                    isBetterLuckNextTime: reward.isBetterLuck,
+                    status: 'UNSCRATCHED',
+                    cardExpiresAt,
+                    coinExpiryDays: campaign.coinExpiryDays || 30
+                });
+
+                await ScratchCardCampaign.updateOne(
+                    { shop: shop._id },
+                    { $inc: { totalCardsIssued: 1 } }
+                );
+
+                generatedScratchCard = {
+                    cardId: scratchCard.cardId,
+                    coinName: scratchCard.coinName,
+                    expiresAt: scratchCard.cardExpiresAt,
+                    validityDays: cardValidityDays
+                };
+            }
+        }
 
         res.json({ 
             success: true, 
             message: isHomeDelivery ? "Home delivery order placed & assigned to PASR delivery fleet!" : "Bill generated successfully", 
             order: newOrder,
+            coinDiscount,
+            actualCoinsDeducted,
+            scratchCard: generatedScratchCard,
             shopName: shop.shopName,
             shopLocation: shop.location || (shop.bazaar ? shop.bazaar.name : "Local Bazaar"),
             shopPhone: shop.phone || shop.contactNumber || shop.ownerPhone || (req.user?.username ? String(req.user.username) : '')
         });
     } catch (e) {
+        console.error("Billing error:", e);
         res.status(500).json({ success: false, message: e.message });
     }
 });
@@ -1207,8 +1405,6 @@ router.delete("/shop/products/:id", verifyToken, async (req, res) => {
     }
 });
 
-module.exports = router;
-
 router.post("/shop/request-payout", verifyToken, async (req, res) => {
     try {
         const shop = await Shop.findOne({ owner: req.user._id });
@@ -1288,3 +1484,245 @@ router.post("/shop/request-payout", verifyToken, async (req, res) => {
         res.status(500).json({ success: false, message: "Failed to process payout request." });
     }
 });
+
+// ==========================================
+// SHOP MARKETING & REWARDS ENDPOINTS
+// ==========================================
+
+// GET /api/shop/marketing/overview
+router.get("/shop/marketing/overview", verifyToken, async (req, res) => {
+    try {
+        const { shopId } = req.query;
+        if (!shopId) return res.status(400).json({ success: false, message: "Missing shopId" });
+
+        const shop = await Shop.findOne({ _id: shopId, owner: req.user._id });
+        if (!shop) return res.status(403).json({ success: false, message: "Shop not found or forbidden" });
+
+        const access = checkShopMarketingAccess(shop);
+
+        let campaign = await ScratchCardCampaign.findOne({ shop: shop._id });
+        if (!campaign) {
+            campaign = await ScratchCardCampaign.create({
+                shop: shop._id,
+                coinName: shop.customCoinName || `${shop.shopName} Coins`,
+                minBillAmount: 100,
+                rewardType: 'RANDOM',
+                fixedCoins: 500,
+                cardValidityDays: 7,
+                coinExpiryDays: 30,
+                isActive: true
+            });
+        }
+
+        // Aggregate real-time stats
+        const totalCardsIssued = campaign.totalCardsIssued || 0;
+        const totalCardsScratched = campaign.totalCardsScratched || 0;
+        const totalCoinsIssued = campaign.totalCoinsIssued || 0;
+        const totalCoinsRedeemed = campaign.totalCoinsRedeemed || 0;
+        const totalCoinsExpired = campaign.totalCoinsExpired || 0;
+        const totalExpenseRupees = (totalCoinsRedeemed / 100).toFixed(2);
+
+        res.json({
+            success: true,
+            access,
+            shop: {
+                _id: shop._id,
+                shopName: shop.shopName,
+                verified: Boolean(shop.verified || shop.isVerified),
+                subscription: shop.subscription,
+                customCoinName: shop.customCoinName || `${shop.shopName} Coins`
+            },
+            banners: Array.isArray(shop.shopImage) ? shop.shopImage : [],
+            campaign,
+            stats: {
+                totalCardsIssued,
+                totalCardsScratched,
+                totalCoinsIssued,
+                totalCoinsRedeemed,
+                totalCoinsExpired,
+                totalExpenseRupees
+            }
+        });
+    } catch (e) {
+        console.error("Marketing overview error:", e);
+        res.status(500).json({ success: false, message: e.message });
+    }
+});
+
+// POST /api/shop/marketing/banners - Upload promotional banners (Max 10)
+router.post("/shop/marketing/banners", verifyToken, upload.array("banners", 10), async (req, res) => {
+    try {
+        const { shopId } = req.body;
+        if (!shopId) return res.status(400).json({ success: false, message: "Missing shopId" });
+
+        const shop = await Shop.findOne({ _id: shopId, owner: req.user._id });
+        if (!shop) return res.status(403).json({ success: false, message: "Shop not found or forbidden" });
+
+        // Access Gate: Must be verified AND have active subscription
+        const access = checkShopMarketingAccess(shop);
+        if (!access.canAccess) {
+            return res.status(403).json({
+                success: false,
+                code: access.lockReason,
+                message: access.lockReason === 'VERIFICATION_REQUIRED'
+                    ? "Shop verification required to upload banners."
+                    : "Active PASR Partner Pro subscription required to manage promotional banners."
+            });
+        }
+
+        shop.shopImage = Array.isArray(shop.shopImage) ? shop.shopImage : [];
+        if (req.files && req.files.length) {
+            for (let file of req.files) {
+                if (shop.shopImage.length >= 10) break;
+                shop.shopImage.push({ url: file.path, filename: file.filename });
+            }
+            await shop.save();
+        }
+
+        res.json({
+            success: true,
+            message: "Banners uploaded successfully",
+            banners: shop.shopImage
+        });
+    } catch (e) {
+        console.error("Banner upload error:", e);
+        res.status(500).json({ success: false, message: e.message });
+    }
+});
+
+// DELETE /api/shop/marketing/banners/:index
+router.delete("/shop/marketing/banners/:index", verifyToken, async (req, res) => {
+    try {
+        const { shopId } = req.query;
+        const index = parseInt(req.params.index, 10);
+        if (!shopId) return res.status(400).json({ success: false, message: "Missing shopId" });
+
+        const shop = await Shop.findOne({ _id: shopId, owner: req.user._id });
+        if (!shop) return res.status(403).json({ success: false, message: "Shop not found or forbidden" });
+
+        // Access Gate
+        const access = checkShopMarketingAccess(shop);
+        if (!access.canAccess) {
+            return res.status(403).json({
+                success: false,
+                code: access.lockReason,
+                message: "Active subscription and verified status required to edit banners."
+            });
+        }
+
+        if (Array.isArray(shop.shopImage) && shop.shopImage[index]) {
+            const removed = shop.shopImage.splice(index, 1);
+            if (removed[0] && removed[0].filename) {
+                try { await cloudinary.uploader.destroy(removed[0].filename); } catch (err) {}
+            }
+            await shop.save();
+        }
+
+        res.json({
+            success: true,
+            message: "Banner deleted successfully",
+            banners: shop.shopImage
+        });
+    } catch (e) {
+        console.error("Banner delete error:", e);
+        res.status(500).json({ success: false, message: e.message });
+    }
+});
+
+// POST /api/shop/marketing/campaign - Configure Scratch & Earn Campaign
+router.post("/shop/marketing/campaign", verifyToken, async (req, res) => {
+    try {
+        const { 
+            shopId, 
+            coinName, 
+            minBillAmount, 
+            rewardType, 
+            fixedCoins, 
+            rewardTiers, 
+            cardValidityDays, 
+            coinExpiryDays, 
+            isActive 
+        } = req.body;
+
+        if (!shopId) return res.status(400).json({ success: false, message: "Missing shopId" });
+
+        const shop = await Shop.findOne({ _id: shopId, owner: req.user._id });
+        if (!shop) return res.status(403).json({ success: false, message: "Shop not found or forbidden" });
+
+        // Access Gate: Must be verified AND have active subscription
+        const access = checkShopMarketingAccess(shop);
+        if (!access.canAccess) {
+            return res.status(403).json({
+                success: false,
+                code: access.lockReason,
+                message: access.lockReason === 'VERIFICATION_REQUIRED'
+                    ? "Shop verification required to configure Scratch & Earn rewards."
+                    : "Active PASR Partner Pro subscription required to configure reward campaigns."
+            });
+        }
+
+        let campaign = await ScratchCardCampaign.findOne({ shop: shop._id });
+        if (!campaign) {
+            campaign = new ScratchCardCampaign({ shop: shop._id });
+        }
+
+        if (coinName !== undefined) {
+            campaign.coinName = String(coinName).trim();
+            shop.customCoinName = String(coinName).trim();
+            await shop.save();
+        }
+        if (minBillAmount !== undefined) campaign.minBillAmount = Math.max(1, Number(minBillAmount));
+        if (rewardType !== undefined) campaign.rewardType = rewardType;
+        if (fixedCoins !== undefined) campaign.fixedCoins = Math.max(0, Number(fixedCoins));
+        if (Array.isArray(rewardTiers)) campaign.rewardTiers = rewardTiers;
+        if (cardValidityDays !== undefined) campaign.cardValidityDays = Math.max(1, Number(cardValidityDays));
+        if (coinExpiryDays !== undefined) campaign.coinExpiryDays = Math.max(1, Number(coinExpiryDays));
+        if (isActive !== undefined) campaign.isActive = Boolean(isActive);
+
+        await campaign.save();
+
+        res.json({
+            success: true,
+            message: "Scratch & Earn campaign updated successfully",
+            campaign
+        });
+    } catch (e) {
+        console.error("Campaign update error:", e);
+        res.status(500).json({ success: false, message: e.message });
+    }
+});
+
+// POST /api/shop/subscription/subscribe - Activate/Extend Shop Subscription
+router.post("/shop/subscription/subscribe", verifyToken, async (req, res) => {
+    try {
+        const { shopId, plan = 'PRO_ANNUAL', durationMonths = 12 } = req.body;
+        if (!shopId) return res.status(400).json({ success: false, message: "Missing shopId" });
+
+        const shop = await Shop.findOne({ _id: shopId, owner: req.user._id });
+        if (!shop) return res.status(403).json({ success: false, message: "Shop not found or forbidden" });
+
+        const now = new Date();
+        const validUntil = new Date(now.getTime() + durationMonths * 30 * 24 * 60 * 60 * 1000);
+
+        shop.subscription = {
+            status: 'ACTIVE',
+            plan: plan || 'PRO_ANNUAL',
+            validUntil: validUntil,
+            paymentId: `SUB_${Date.now()}`,
+            subscribedAt: now
+        };
+
+        await shop.save();
+
+        res.json({
+            success: true,
+            message: `Shop subscribed to ${plan} until ${validUntil.toDateString()}`,
+            subscription: shop.subscription
+        });
+    } catch (e) {
+        console.error("Subscription error:", e);
+        res.status(500).json({ success: false, message: e.message });
+    }
+});
+
+module.exports = router;

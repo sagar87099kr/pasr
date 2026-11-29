@@ -327,6 +327,7 @@ app.use("/api/notifications", require("./routes/apiNotification.js"));
 app.use("/api/fcm", require("./routes/fcm.js"));
 app.use("/api/payment", require("./routes/payment.js"));
 app.use("/api/bazaars", require("./routes/bazaar.js"));
+app.use("/api/rewards", require("./routes/rewards.js"));
 app.use("/api", require("./routes/api-partner.js"));
 app.use("/api/personalization", require("./routes/personalization.js"));
 app.use("/api/admin", require("./routes/adminApi.js"));
