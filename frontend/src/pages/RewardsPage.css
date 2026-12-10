@@ -246,11 +246,11 @@
   gap: 8px;
 }
 
-/* Scratch Card Grid */
+/* Scratch Card & Consolidated Shop Card Grid (2 cards per row) */
 .rw-cards-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
-  gap: 16px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
   margin-bottom: 28px;
 }
 
@@ -258,25 +258,39 @@
   position: relative;
   overflow: hidden;
   border: none;
-  text-align: left;
+  text-align: center;
   width: 100%;
-  min-height: 210px;
+  min-height: 225px;
   border-radius: 22px;
-  padding: 18px;
-  background: linear-gradient(145deg, #fbbf24 0%, #f59e0b 45%, #b45309 100%);
+  padding: 16px;
+  background: linear-gradient(145deg, #f59e0b 0%, #d97706 45%, #b45309 100%);
   color: #ffffff;
   cursor: pointer;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  box-shadow: 0 12px 26px -8px rgba(180, 83, 9, 0.45);
+  box-shadow: 0 12px 26px -8px rgba(180, 83, 9, 0.42);
   transition: box-shadow 0.2s ease, transform 0.2s ease;
+}
+
+.rw-foil-card.royal {
+  background: linear-gradient(145deg, #1e3a8a 0%, #312e81 50%, #4f46e5 100%);
+  box-shadow: 0 12px 26px -8px rgba(49, 46, 129, 0.42);
+}
+
+.rw-foil-coin-wrap {
+  display: flex;
+  justify-content: center;
+  margin-bottom: 8px;
 }
 
 @media (prefers-reduced-motion: no-preference) {
   .rw-foil-card:hover {
     transform: translateY(-4px);
     box-shadow: 0 18px 32px -10px rgba(180, 83, 9, 0.55);
+  }
+  .rw-foil-card.royal:hover {
+    box-shadow: 0 18px 32px -10px rgba(49, 46, 129, 0.55);
   }
 }
 
@@ -351,6 +365,305 @@
   text-align: center;
   text-transform: uppercase;
   box-shadow: 0 4px 10px rgba(0, 0, 0, 0.12);
+}
+
+.rw-foil-card.royal .rw-foil-cta {
+  color: #1e3a8a;
+}
+
+/* Consolidated Per-Shop Reward Card (Navi-style 2 per row) */
+.rw-consolidated-card {
+  position: relative;
+  overflow: hidden;
+  width: 100%;
+  min-height: 228px;
+  border-radius: 22px;
+  padding: 14px;
+  background: #ffffff;
+  border: 1px solid var(--rw-slate-200);
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  align-items: stretch;
+  text-align: center;
+  cursor: pointer;
+  box-shadow: 0 8px 22px -10px rgba(15, 23, 42, 0.14);
+  transition: transform 0.2s ease, box-shadow 0.2s ease, border-color 0.2s ease;
+}
+
+.rw-consolidated-card.active {
+  border: 1.5px solid #fde68a;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .rw-consolidated-card:hover {
+    transform: translateY(-3px);
+    box-shadow: 0 16px 28px -12px rgba(30, 58, 138, 0.22);
+    border-color: #fbbf24;
+  }
+}
+
+.rw-consolidated-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.rw-consolidated-count {
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: #f1f5f9;
+  color: #334155;
+  font-size: 11px;
+  font-weight: 800;
+}
+
+.rw-consolidated-new {
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: #fef3c7;
+  color: #b45309;
+  font-size: 10px;
+  font-weight: 800;
+}
+
+.rw-consolidated-exp {
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: #fee2e2;
+  color: #b91c1c;
+  font-size: 10px;
+  font-weight: 800;
+}
+
+.rw-consolidated-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #cbd5e1;
+}
+
+.rw-consolidated-dot.on {
+  background: #10b981;
+}
+
+.rw-consolidated-center {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  margin: 10px 0;
+}
+
+.rw-consolidated-coin-halo {
+  padding: 7px;
+  border-radius: 50%;
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.rw-consolidated-coins {
+  font-size: 18px;
+  font-weight: 900;
+  line-height: 1.15;
+}
+
+.rw-consolidated-coins.positive {
+  color: #059669;
+}
+
+.rw-consolidated-coins.muted {
+  color: #64748b;
+}
+
+.rw-consolidated-shop {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--rw-slate-900);
+  line-height: 1.25;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+
+.rw-consolidated-cta {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 7px 10px;
+  border-radius: 10px;
+  background: #f8fafc;
+  border: 1px solid var(--rw-slate-200);
+  color: var(--rw-primary);
+  font-size: 11.5px;
+  font-weight: 800;
+}
+
+/* Native <dialog> Per-Shop Rewards Breakdown Modal */
+dialog.pasr-shop-rewards-dialog {
+  border: none;
+  padding: 0;
+  margin: auto;
+  border-radius: 26px;
+  max-width: 520px;
+  width: calc(100% - 24px);
+  max-height: min(88vh, 720px);
+  background: #f8fafc;
+  box-shadow: 0 25px 60px -12px rgba(15, 23, 42, 0.48);
+  overflow: hidden;
+}
+
+dialog.pasr-shop-rewards-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+dialog.pasr-shop-rewards-dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog.pasr-shop-rewards-dialog::backdrop {
+  background: rgba(15, 23, 42, 0.68);
+  backdrop-filter: blur(4px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+.rw-shop-modal-inner {
+  display: flex;
+  flex-direction: column;
+  max-height: min(88vh, 720px);
+}
+
+.rw-shop-modal-banner {
+  background: linear-gradient(135deg, #0f172a 0%, #1e3a8a 100%);
+  color: #ffffff;
+  padding: 20px;
+}
+
+.rw-shop-modal-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.rw-shop-modal-brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.rw-shop-modal-title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 800;
+  color: #ffffff;
+  line-height: 1.2;
+}
+
+.rw-shop-modal-loc {
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.75);
+  margin-top: 2px;
+}
+
+.rw-shop-modal-close {
+  min-width: 34px;
+  min-height: 34px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  background: rgba(255, 255, 255, 0.12);
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.rw-shop-modal-balance {
+  margin-top: 16px;
+  padding: 14px;
+  border-radius: 16px;
+  background: rgba(255, 255, 255, 0.1);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.rw-shop-modal-balance-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.76);
+}
+
+.rw-shop-modal-balance-val {
+  font-size: 23px;
+  font-weight: 900;
+  color: #fef08a;
+  line-height: 1.15;
+}
+
+.rw-shop-modal-balance-val span {
+  font-size: 13px;
+  font-weight: 700;
+  color: #ffffff;
+}
+
+.rw-shop-modal-visit {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 9px 14px;
+  border-radius: 12px;
+  background: #fbbf24;
+  color: #0f172a !important;
+  font-size: 12px;
+  font-weight: 800;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.rw-shop-modal-expiry {
+  margin-top: 10px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #fde68a;
+}
+
+.rw-shop-modal-body {
+  padding: 18px 20px 22px;
+  overflow-y: auto;
+  flex: 1;
+}
+
+.rw-shop-modal-sec-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.rw-shop-modal-sec-head h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 800;
+  color: var(--rw-slate-900);
 }
 
 /* Wallets Grid */
@@ -826,9 +1139,10 @@ dialog.pasr-scratch-dialog::backdrop {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 10px;
   }
-  .rw-foil-card {
-    min-height: 175px;
-    padding: 14px;
+  .rw-foil-card,
+  .rw-consolidated-card {
+    min-height: 196px;
+    padding: 12px;
     border-radius: 18px;
   }
   .rw-wallets-grid {

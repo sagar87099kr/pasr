@@ -1,7 +1,6 @@
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import {
   Gift,
-  Coins,
   Wallet,
   History,
   Sparkles,
@@ -13,9 +12,11 @@ import {
   ArrowUpRight,
   RefreshCw,
   Frown,
-  Lock
+  Lock,
+  X
 } from 'lucide-react';
 import ScratchModal from '../components/ScratchModal';
+import GoldenCoinIcon from '../components/GoldenCoinIcon';
 import './RewardsPage.css';
 
 function formatDate(dateVal) {
@@ -53,6 +54,8 @@ export default function RewardsPage({ isLoggedIn }) {
   const [recentTransactions, setRecentTransactions] = useState([]);
 
   const [activeScratchCard, setActiveScratchCard] = useState(null);
+  const [selectedShopGroup, setSelectedShopGroup] = useState(null);
+  const shopDialogRef = useRef(null);
   const tabRefs = useRef({});
 
   const fetchRewardsData = useCallback(async () => {
@@ -105,6 +108,206 @@ export default function RewardsPage({ isLoggedIn }) {
   );
 
   const totalRupeeValue = useMemo(() => (totalActiveCoins / 100).toFixed(2), [totalActiveCoins]);
+
+  // Consolidate scratched cards, redemptions & active balances into ONE card per shop
+  const consolidatedShopRewards = useMemo(() => {
+    const grouped = new Map();
+
+    const ensureGroup = (key, defaults = {}) => {
+      if (!grouped.has(key)) {
+        grouped.set(key, {
+          shopId: defaults.shopId || key,
+          shopName: defaults.shopName || 'Shop',
+          shopLocation: defaults.shopLocation || '',
+          shopImage: defaults.shopImage || '',
+          coinName: defaults.coinName || 'Coins',
+          activeCoins: 0,
+          hasWalletRecord: false,
+          expiringSoon: 0,
+          nearestExpiry: null,
+          latestActivityAt: '',
+          scratchedCards: [],
+          expiredCards: [],
+          transactions: [],
+          unscratchedCount: 0
+        });
+      }
+      return grouped.get(key);
+    };
+
+    for (const w of shopBalances) {
+      const sid = String(w.shopId || '');
+      if (!sid) continue;
+      const g = ensureGroup(sid, {
+        shopId: sid,
+        shopName: w.shopName || 'Shop',
+        shopLocation: w.shopLocation || '',
+        shopImage: w.shopImage || '',
+        coinName: w.coinName || 'Coins'
+      });
+      g.activeCoins = Number(w.activeCoins || 0);
+      g.hasWalletRecord = true;
+      g.expiringSoon = Number(w.expiringCoinsNext7Days || 0);
+      g.nearestExpiry = w.nearestExpiry || null;
+    }
+
+    for (const card of scratchedCards) {
+      const shop = card.shop && typeof card.shop === 'object' ? card.shop : {};
+      const sid = String(shop._id || shop.id || card.shop || '');
+      const fallbackName = shop.shopName || 'Shop';
+      const key = sid || `name:${fallbackName}`;
+      const g = ensureGroup(key, {
+        shopId: sid || null,
+        shopName: fallbackName,
+        shopLocation: shop.location || '',
+        coinName: card.coinName || 'Coins'
+      });
+      g.scratchedCards.push(card);
+      const dt = String(card.scratchedAt || card.updatedAt || card.createdAt || '');
+      if (dt > g.latestActivityAt) g.latestActivityAt = dt;
+      if (!g.hasWalletRecord) {
+        g.activeCoins += Number(card.rewardCoins || 0);
+      }
+    }
+
+    for (const card of expiredCards) {
+      const shop = card.shop && typeof card.shop === 'object' ? card.shop : {};
+      const sid = String(shop._id || shop.id || card.shop || '');
+      const fallbackName = shop.shopName || 'Shop';
+      const key = sid || `name:${fallbackName}`;
+      if (grouped.has(key)) {
+        grouped.get(key).expiredCards.push(card);
+      }
+    }
+
+    for (const card of unscratchedCards) {
+      const shop = card.shop && typeof card.shop === 'object' ? card.shop : {};
+      const sid = String(shop._id || shop.id || card.shop || '');
+      const fallbackName = shop.shopName || 'Shop';
+      const key = sid || `name:${fallbackName}`;
+      if (grouped.has(key)) {
+        grouped.get(key).unscratchedCount += 1;
+      }
+    }
+
+    for (const tx of recentTransactions) {
+      const sid = String(tx.shopId || '');
+      const sname = String(tx.shopName || '').trim().toLowerCase();
+      let g = sid ? grouped.get(sid) : null;
+      if (!g && sname) {
+        for (const candidate of grouped.values()) {
+          if (candidate.shopName.trim().toLowerCase() === sname) {
+            g = candidate;
+            break;
+          }
+        }
+      }
+      if (g) {
+        g.transactions.push(tx);
+        const dt = String(tx.createdAt || '');
+        if (dt > g.latestActivityAt) g.latestActivityAt = dt;
+      }
+    }
+
+    return Array.from(grouped.values())
+      .filter((g) => g.scratchedCards.length > 0 || g.activeCoins > 0)
+      .sort((a, b) => {
+        const aPos = a.activeCoins > 0 ? 1 : 0;
+        const bPos = b.activeCoins > 0 ? 1 : 0;
+        if (aPos !== bPos) return bPos - aPos;
+        if (b.latestActivityAt !== a.latestActivityAt) {
+          return b.latestActivityAt.localeCompare(a.latestActivityAt);
+        }
+        return b.activeCoins - a.activeCoins;
+      });
+  }, [shopBalances, scratchedCards, expiredCards, unscratchedCards, recentTransactions]);
+
+  // Open / close native <dialog> for selected shop reward breakdown
+  useEffect(() => {
+    const dialog = shopDialogRef.current;
+    if (!dialog) return;
+
+    if (selectedShopGroup) {
+      if (!dialog.open) {
+        dialog.showModal();
+      }
+    } else if (dialog.open) {
+      dialog.close();
+    }
+
+    const onClose = () => {
+      dialog.returnValue = '';
+      setSelectedShopGroup(null);
+    };
+
+    // Light-dismiss fallback for browsers lacking <dialog closedby="any"> (e.g. Safari)
+    let pressedOutside = false;
+    const isOutside = (e) => {
+      const r = dialog.getBoundingClientRect();
+      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+    };
+    const onPointerDown = (e) => {
+      if (!('closedBy' in HTMLDialogElement.prototype)) {
+        pressedOutside = isOutside(e);
+      }
+    };
+    const onPointerUp = (e) => {
+      if (!('closedBy' in HTMLDialogElement.prototype) && pressedOutside && isOutside(e)) {
+        dialog.close();
+      }
+      pressedOutside = false;
+    };
+
+    dialog.addEventListener('close', onClose);
+    dialog.addEventListener('pointerdown', onPointerDown);
+    dialog.addEventListener('pointerup', onPointerUp);
+    return () => {
+      dialog.removeEventListener('close', onClose);
+      dialog.removeEventListener('pointerdown', onPointerDown);
+      dialog.removeEventListener('pointerup', onPointerUp);
+    };
+  }, [selectedShopGroup]);
+
+  const selectedShopTimeline = useMemo(() => {
+    if (!selectedShopGroup) return [];
+    const items = [];
+    for (const c of selectedShopGroup.scratchedCards) {
+      const isLuck = c.isBetterLuckNextTime === true || Number(c.rewardCoins || 0) <= 0;
+      items.push({
+        id: `sc-${c._id || c.cardId}`,
+        kind: isLuck ? 'LUCK' : 'WON',
+        title: isLuck ? 'Better luck next time' : 'Scratch Card Reward',
+        billNumber: c.billNumber || '',
+        coins: Number(c.rewardCoins || 0),
+        date: c.scratchedAt || c.updatedAt || c.createdAt,
+        expiresAt: c.coinExpiresAt || null
+      });
+    }
+    for (const c of selectedShopGroup.expiredCards) {
+      items.push({
+        id: `ex-${c._id || c.cardId}`,
+        kind: 'EXPIRED_CARD',
+        title: 'Unscratched card expired',
+        billNumber: c.billNumber || '',
+        coins: 0,
+        date: c.cardExpiresAt || c.createdAt,
+        expiresAt: null
+      });
+    }
+    for (const tx of selectedShopGroup.transactions) {
+      if (tx.type === 'CREDIT_SCRATCH') continue;
+      items.push({
+        id: `tx-${tx.id || tx._id}`,
+        kind: tx.type,
+        title: tx.type === 'DEBIT_REDEMPTION' ? 'Redeemed on Bill' : 'Coins Expired',
+        subtitle: tx.description || '',
+        coins: Number(tx.coins || 0),
+        date: tx.createdAt,
+        expiresAt: null
+      });
+    }
+    return items.sort((a, b) => new Date(b.date || 0).getTime() - new Date(a.date || 0).getTime());
+  }, [selectedShopGroup]);
 
   // Combined timeline of scratched/expired cards and coin transactions for History tab
   const unifiedHistory = useMemo(() => {
@@ -213,7 +416,7 @@ export default function RewardsPage({ isLoggedIn }) {
               </p>
             </div>
             <div className="rw-rate-pill">
-              <Coins size={18} color="#D97706" aria-hidden="true" />
+              <GoldenCoinIcon size={24} />
               <span>{totalActiveCoins.toLocaleString('en-IN')} Total Coins</span>
             </div>
           </div>
@@ -373,32 +576,35 @@ export default function RewardsPage({ isLoggedIn }) {
                     </div>
                   ) : (
                     <div className="rw-cards-grid">
-                      {unscratchedCards.map((card) => {
+                      {unscratchedCards.map((card, idx) => {
                         const daysLeft = getDaysRemaining(card.cardExpiresAt);
                         const shopName = card.shop?.shopName || 'Partner Shop';
                         const coinName = card.coinName || 'Coins';
+                        const isRoyal = idx % 2 === 0;
                         return (
                           <button
                             key={card._id || card.cardId}
                             type="button"
-                            className="rw-foil-card"
+                            className={`rw-foil-card ${isRoyal ? 'royal' : ''}`}
                             onClick={() => setActiveScratchCard(card)}
                           >
                             <div className="rw-foil-pattern" aria-hidden="true" />
                             <div className="rw-foil-top">
-                              <span className="rw-foil-pill">PASR REWARD</span>
-                              {daysLeft !== null && (
-                                <span className="rw-foil-expiry">
-                                  {daysLeft <= 1 ? 'Expires today' : `${daysLeft}d left`}
-                                </span>
-                              )}
+                              <span className="rw-foil-pill">
+                                {daysLeft !== null
+                                  ? daysLeft <= 1
+                                    ? 'Expires today'
+                                    : `${daysLeft}d left`
+                                  : 'PASR REWARD'}
+                              </span>
+                              <Sparkles size={15} color="#FEF08A" aria-hidden="true" />
                             </div>
                             <div className="rw-foil-body">
-                              <div className="rw-foil-shop">{shopName}</div>
-                              <div className="rw-foil-meta">
-                                Win {coinName}
-                                {card.billNumber ? ` • Bill #${card.billNumber}` : ''}
+                              <div className="rw-foil-coin-wrap">
+                                <GoldenCoinIcon size={44} />
                               </div>
+                              <div className="rw-foil-shop">{shopName}</div>
+                              <div className="rw-foil-meta">Win {coinName}</div>
                             </div>
                             <div className="rw-foil-cta">Tap to Scratch</div>
                           </button>
@@ -407,55 +613,63 @@ export default function RewardsPage({ isLoggedIn }) {
                     </div>
                   )}
 
-                  {/* Recent Scratched Summary right below unscratched cards */}
-                  {scratchedCards.length > 0 && (
-                    <section aria-labelledby="recent-scratched-heading">
+                  {/* Shop-Wise Consolidated Reward Cards (2 Cards Per Row) */}
+                  {consolidatedShopRewards.length > 0 && (
+                    <section aria-labelledby="shop-rewards-heading">
                       <div className="rw-section-header">
-                        <h2 id="recent-scratched-heading" className="rw-section-title">
+                        <h2 id="shop-rewards-heading" className="rw-section-title">
                           <CheckCircle2 size={19} color="#059669" aria-hidden="true" />
-                          Recently Scratched Cards
+                          My Shop Rewards
                         </h2>
-                        <button
-                          type="button"
-                          onClick={() => setActiveTab('history')}
-                          className="rw-visit-shop-link"
-                          style={{ background: 'none', border: 'none', cursor: 'pointer', padding: 0 }}
-                        >
-                          View All History
-                          <ArrowUpRight size={14} aria-hidden="true" />
-                        </button>
+                        <span style={{ fontSize: '12px', fontWeight: 700, color: '#64748b' }}>
+                          Tap a shop card to see all earned rewards
+                        </span>
                       </div>
-                      <ul className="rw-history-list">
-                        {scratchedCards.slice(0, 6).map((card) => {
-                          const isLuck = card.isBetterLuckNextTime === true || Number(card.rewardCoins || 0) <= 0;
+                      <div className="rw-cards-grid">
+                        {consolidatedShopRewards.map((group) => {
+                          const rewardCount = group.scratchedCards.length;
+                          const isActive = group.activeCoins > 0;
                           return (
-                            <li key={card._id || card.cardId} className="rw-history-item">
-                              <div className="rw-history-left">
-                                <div className={`rw-history-icon ${isLuck ? 'luck' : 'won'}`}>
-                                  {isLuck ? <Frown size={20} aria-hidden="true" /> : <Coins size={20} aria-hidden="true" />}
-                                </div>
-                                <div style={{ minWidth: 0 }}>
-                                  <div className="rw-history-title">{card.shop?.shopName || 'Shop'}</div>
-                                  <div className="rw-history-sub">
-                                    {isLuck
-                                      ? 'Better luck next time!'
-                                      : `Won ${card.rewardCoins} ${card.coinName || 'Coins'}`}
-                                    {card.billNumber ? ` • Bill #${card.billNumber}` : ''}
-                                  </div>
-                                </div>
+                            <button
+                              key={String(group.shopId || group.shopName)}
+                              type="button"
+                              className={`rw-consolidated-card ${isActive ? 'active' : ''}`}
+                              onClick={() => setSelectedShopGroup(group)}
+                            >
+                              <div className="rw-consolidated-top">
+                                <span className="rw-consolidated-count">
+                                  {rewardCount} {rewardCount === 1 ? 'Reward' : 'Rewards'}
+                                </span>
+                                {group.unscratchedCount > 0 ? (
+                                  <span className="rw-consolidated-new">+{group.unscratchedCount} New</span>
+                                ) : group.expiringSoon > 0 ? (
+                                  <span className="rw-consolidated-exp">Expiring</span>
+                                ) : (
+                                  <span
+                                    className={`rw-consolidated-dot ${isActive ? 'on' : ''}`}
+                                    aria-hidden="true"
+                                  />
+                                )}
                               </div>
-                              <div className="rw-history-right">
-                                <div className={`rw-history-amount ${isLuck ? 'muted' : 'positive'}`}>
-                                  {isLuck ? '0 Coins' : `+${card.rewardCoins || 0} Coins`}
+
+                              <div className="rw-consolidated-center">
+                                <div className="rw-consolidated-coin-halo">
+                                  <GoldenCoinIcon size={46} />
                                 </div>
-                                <div className="rw-history-date">
-                                  {formatDate(card.scratchedAt || card.createdAt)}
+                                <div className={`rw-consolidated-coins ${isActive ? 'positive' : 'muted'}`}>
+                                  {group.activeCoins.toLocaleString('en-IN')} Coins
                                 </div>
+                                <div className="rw-consolidated-shop">{group.shopName}</div>
                               </div>
-                            </li>
+
+                              <div className="rw-consolidated-cta">
+                                <span>View Details</span>
+                                <ArrowUpRight size={13} aria-hidden="true" />
+                              </div>
+                            </button>
                           );
                         })}
-                      </ul>
+                      </div>
                     </section>
                   )}
                 </div>
@@ -646,7 +860,7 @@ export default function RewardsPage({ isLoggedIn }) {
                                 ) : item.isLuck ? (
                                   <Frown size={20} aria-hidden="true" />
                                 ) : (
-                                  <Coins size={20} aria-hidden="true" />
+                                  <GoldenCoinIcon size={24} />
                                 )}
                               </div>
                               <div style={{ minWidth: 0 }}>
@@ -694,6 +908,124 @@ export default function RewardsPage({ isLoggedIn }) {
           onRevealed={fetchRewardsData}
         />
       )}
+
+      {/* Native <dialog> Shop Consolidated Rewards Breakdown Modal */}
+      <dialog
+        ref={shopDialogRef}
+        className="pasr-shop-rewards-dialog"
+        closedby="any"
+        aria-labelledby="shop-rewards-modal-title"
+      >
+        {selectedShopGroup && (
+          <div className="rw-shop-modal-inner">
+            <div className="rw-shop-modal-banner">
+              <div className="rw-shop-modal-top">
+                <div className="rw-shop-modal-brand">
+                  <GoldenCoinIcon size={48} />
+                  <div style={{ minWidth: 0 }}>
+                    <h1 id="shop-rewards-modal-title" className="rw-shop-modal-title">
+                      {selectedShopGroup.shopName}
+                    </h1>
+                    {selectedShopGroup.shopLocation && (
+                      <div className="rw-shop-modal-loc">{selectedShopGroup.shopLocation}</div>
+                    )}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="rw-shop-modal-close"
+                  onClick={() => shopDialogRef.current?.close()}
+                  aria-label="Close shop rewards dialog"
+                  autoFocus
+                >
+                  <X size={18} aria-hidden="true" />
+                </button>
+              </div>
+
+              <div className="rw-shop-modal-balance">
+                <div>
+                  <div className="rw-shop-modal-balance-label">Accumulated Active Coins</div>
+                  <div className="rw-shop-modal-balance-val">
+                    {selectedShopGroup.activeCoins.toLocaleString('en-IN')}{' '}
+                    <span>Coins</span>
+                  </div>
+                </div>
+                {selectedShopGroup.shopId && !String(selectedShopGroup.shopId).startsWith('name:') && (
+                  <a href={`/shops/${selectedShopGroup.shopId}`} className="rw-shop-modal-visit">
+                    Shop Now
+                    <ArrowUpRight size={14} aria-hidden="true" />
+                  </a>
+                )}
+              </div>
+
+              {selectedShopGroup.nearestExpiry && selectedShopGroup.activeCoins > 0 && (
+                <div className="rw-shop-modal-expiry">
+                  <Clock size={13} aria-hidden="true" />
+                  <span>Valid until {formatDate(selectedShopGroup.nearestExpiry)}</span>
+                </div>
+              )}
+            </div>
+
+            <div className="rw-shop-modal-body">
+              <div className="rw-shop-modal-sec-head">
+                <h2>Rewards From This Shop ({selectedShopTimeline.length})</h2>
+                <span className="rw-coin-badge">{selectedShopGroup.coinName}</span>
+              </div>
+
+              {selectedShopTimeline.length === 0 ? (
+                <p style={{ margin: '12px 0', color: '#64748b', fontSize: '13px' }}>
+                  No reward cards recorded yet for this store.
+                </p>
+              ) : (
+                <ul className="rw-history-list">
+                  {selectedShopTimeline.map((ev) => {
+                    const isWon = ev.kind === 'WON';
+                    const isDebit = ev.kind === 'DEBIT_REDEMPTION';
+                    const isExpired = ev.kind === 'EXPIRED' || ev.kind === 'EXPIRED_CARD';
+                    const isLuck = ev.kind === 'LUCK';
+                    return (
+                      <li key={ev.id} className="rw-history-item">
+                        <div className="rw-history-left">
+                          {isWon ? (
+                            <GoldenCoinIcon size={34} />
+                          ) : (
+                            <div className={`rw-history-icon ${isExpired ? 'expired' : isDebit ? 'redeemed' : 'luck'}`}>
+                              {isExpired ? (
+                                <XCircle size={18} aria-hidden="true" />
+                              ) : isDebit ? (
+                                <Store size={18} aria-hidden="true" />
+                              ) : (
+                                <Frown size={18} aria-hidden="true" />
+                              )}
+                            </div>
+                          )}
+                          <div style={{ minWidth: 0 }}>
+                            <div className="rw-history-title">{ev.title}</div>
+                            <div className="rw-history-sub">
+                              {ev.billNumber ? `Bill #${ev.billNumber}` : ev.subtitle || 'Reward activity'}
+                              {isWon && ev.expiresAt ? ` • Expires ${formatDate(ev.expiresAt)}` : ''}
+                            </div>
+                          </div>
+                        </div>
+                        <div className="rw-history-right">
+                          <div
+                            className={`rw-history-amount ${
+                              isExpired || isLuck ? 'muted' : isDebit ? 'negative' : 'positive'
+                            }`}
+                          >
+                            {isExpired ? 'Expired' : isLuck ? '0 Coins' : `${isDebit ? '-' : '+'}${ev.coins} Coins`}
+                          </div>
+                          <div className="rw-history-date">{formatDate(ev.date)}</div>
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </div>
+          </div>
+        )}
+      </dialog>
     </main>
   );
 }

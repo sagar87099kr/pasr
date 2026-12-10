@@ -330,7 +330,7 @@ router.get("/wallet", authenticateCustomer, async (req, res) => {
         })
         .populate('shop', 'shopName shopImage')
         .sort({ createdAt: -1 })
-        .limit(20)
+        .limit(100)
         .lean();
 
         const formattedTransactions = recentTransactions.map(tx => ({
@@ -339,6 +339,7 @@ router.get("/wallet", authenticateCustomer, async (req, res) => {
             coins: tx.coins,
             rupeeValue: (tx.coins / 100).toFixed(2),
             coinName: tx.coinName,
+            shopId: tx.shop ? String(tx.shop._id) : null,
             shopName: tx.shop ? tx.shop.shopName : 'Shop',
             description: tx.description,
             expiresAt: tx.expiresAt,

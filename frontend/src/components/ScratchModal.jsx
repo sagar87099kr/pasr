@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { Sparkles, X, Frown, ArrowUpRight, Clock } from 'lucide-react';
+import GoldenCoinIcon from './GoldenCoinIcon';
 import './ScratchModal.css';
 
 function formatExpiryDate(dateVal) {
@@ -246,7 +247,9 @@ export default function ScratchModal({ card, onClose, onRevealed }) {
                 </div>
               ) : (
                 <div className="rw-prize-pop">
-                  <Sparkles size={42} color="#D97706" aria-hidden="true" style={{ marginBottom: '6px' }} />
+                  <div style={{ display: 'inline-flex', justifyContent: 'center', marginBottom: '8px' }}>
+                    <GoldenCoinIcon size={58} />
+                  </div>
                   <div
                     style={{
                       fontSize: '11px',
