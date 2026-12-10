@@ -160,7 +160,7 @@
       <div class="d-flex align-items-center gap-2 gap-sm-3">
         <!-- PASR Coins -->
         <% if (typeof currUser !== 'undefined' && currUser) { %>
-          <a href="/user" class="d-flex align-items-center gap-1 me-2 text-decoration-none profile-icon-hover" title="Your PASR Coins - View Profile">
+          <a href="/rewards" class="d-flex align-items-center gap-1 me-2 text-decoration-none profile-icon-hover" title="Rewards & Scratch Cards">
             <i class="fa-solid fa-coins text-warning" style="font-size: 16px;"></i>
             <span style="font-size: 14px; font-weight: 800; color: #2563eb;">
               <%= currUser.coins || 0 %>
@@ -206,6 +206,7 @@
             </a>
             <ul class="dropdown-menu dropdown-menu-end position-absolute glass-dropdown">
               <li><a class="dropdown-item" href="/user">Profile</a></li>
+              <li><a class="dropdown-item" href="/rewards">Rewards & Scratch Cards</a></li>
               <li><a class="dropdown-item" href="/api/orders/my-orders">My Orders</a></li>
               <li>
                 <a class="dropdown-item d-flex justify-content-between align-items-center" href="/api/cart">
@@ -594,21 +595,27 @@
 
 <script>
   let pcPendingCallback = null;
-  const userProfileName = "<%= (typeof currUser !== 'undefined' && currUser) ? (currUser.name || '') : '' %>";
-  const userProfileAddress = "<%= (typeof currUser !== 'undefined' && currUser) ? (currUser.address || '') : '' %>";
+  const userProfileName = <%- JSON.stringify((typeof currUser !== 'undefined' && currUser) ? (currUser.name || '') : '') %>;
+  const userProfileAddress = <%- JSON.stringify((typeof currUser !== 'undefined' && currUser) ? (currUser.address || '') : '') %>;
   const isLoggedIn = <%= (typeof currUser !== 'undefined' && currUser) ? 'true' : 'false' %>;
 
   function requireProfileCompletion(callback) {
     if (!isLoggedIn) {
-      window.location.href = '/login';
+      const target = encodeURIComponent(window.location.pathname + window.location.search);
+      window.location.href = '/alreadyLogin?redirect=' + target;
       return;
     }
     
     // Check if name and address exist and are not just whitespace
-    if (userProfileName.trim() === '' || userProfileAddress.trim() === '') {
-      pcPendingCallback = callback;
-      const pcModal = new bootstrap.Modal(document.getElementById('profileCompletionModal'));
-      pcModal.show();
+    if (String(userProfileName || '').trim() === '' || String(userProfileAddress || '').trim() === '') {
+      const modalEl = document.getElementById('profileCompletionModal');
+      if (modalEl && typeof window.bootstrap !== 'undefined' && window.bootstrap.Modal) {
+        pcPendingCallback = callback;
+        const pcModal = window.bootstrap.Modal.getOrCreateInstance(modalEl);
+        pcModal.show();
+      } else {
+        callback();
+      }
     } else {
       // Profile is complete
       callback();

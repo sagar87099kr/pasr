@@ -48,12 +48,30 @@
     }
 
     .pasr-bottom-nav-icon {
+        position: relative;
         height: 24px;
         width: 24px;
         display: flex;
         align-items: center;
         justify-content: center;
         transition: transform 0.15s ease;
+    }
+
+    .pasr-nav-dot {
+        position: absolute;
+        top: -2px;
+        right: -3px;
+        width: 9px;
+        height: 9px;
+        border-radius: 50%;
+        background: #ef4444;
+        border: 1.5px solid #ffffff;
+        display: none;
+        pointer-events: none;
+    }
+
+    .pasr-nav-dot.visible {
+        display: block;
     }
 
     .pasr-bottom-nav-icon svg {
@@ -128,17 +146,21 @@
             <span class="pasr-bottom-nav-label">Shops</span>
         </a>
 
-        <!-- 3. Apni Dukan (Icons.shopping_basket_outlined / Icons.shopping_basket) -->
-        <a href="/apni-dukan" class="pasr-bottom-nav-item" data-route="apnidukan" id="bottomNavApniDukan">
+        <!-- 3. Rewards (Icons.card_giftcard_outlined / Icons.card_giftcard) -->
+        <a href="/rewards" class="pasr-bottom-nav-item" data-route="rewards" id="bottomNavRewards">
             <div class="pasr-bottom-nav-icon">
-                <svg class="nav-icon-inactive" viewBox="0 0 24 24" fill="currentColor">
-                    <path d="M17.21 9l-4.38-6.56c-.19-.28-.51-.44-.83-.44s-.64.16-.83.44L6.79 9H2c-.55 0-1 .45-1 1 0 .09.01.18.04.27l2.54 9.27c.23.84 1 1.46 1.92 1.46h13c.92 0 1.69-.62 1.93-1.46l2.54-9.27L23 10c0-.55-.45-1-1-1h-4.79zM9 9l3-4.5L15 9H9zm3 8c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zM4.68 18l-1.92-7h18.48l-1.92 7H4.68z"/>
+                <svg class="nav-icon-inactive" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="3" y="8" width="18" height="4" rx="1"/>
+                    <path d="M12 8v13"/>
+                    <path d="M19 12v7a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2v-7"/>
+                    <path d="M7.5 8a2.5 2.5 0 0 1 0-5A4.8 8 0 0 1 12 8a4.8 8 0 0 1 4.5-5 2.5 2.5 0 0 1 0 5"/>
                 </svg>
-                <svg class="nav-icon-active" viewBox="0 0 24 24" fill="currentColor">
-                    <path d="M17.21 9l-4.38-6.56c-.19-.28-.51-.44-.83-.44s-.64.16-.83.44L6.79 9H2c-.55 0-1 .45-1 1 0 .09.01.18.04.27l2.54 9.27c.23.84 1 1.46 1.92 1.46h13c.92 0 1.69-.62 1.93-1.46l2.54-9.27L23 10c0-.55-.45-1-1-1h-4.79zM9 9l3-4.5L15 9H9zm3 8c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2z"/>
+                <svg class="nav-icon-active" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                    <path d="M20 6h-2.18c.11-.31.18-.65.18-1 0-1.66-1.34-3-3-3-1.05 0-1.96.54-2.5 1.35l-.5.67-.5-.68C10.96 2.54 10.05 2 9 2 7.34 2 6 3.34 6 5c0 .35.07.69.18 1H4c-1.11 0-1.99.89-1.99 2L2 19c0 1.11.89 2 2 2h16c1.11 0 2-.89 2-2V8c0-1.11-.89-2-2-2zm-5-2c.55 0 1 .45 1 1s-.45 1-1 1-1-.45-1-1 .45-1 1-1zM9 4c.55 0 1 .45 1 1s-.45 1-1 1-1-.45-1-1 .45-1 1-1zm11 15H4v-2h16v2zm0-5H4V8h5.08L7 10.83 8.62 12 11 8.76l1-1.36 1 1.36L15.38 12 17 10.83 14.92 8H20v6z"/>
                 </svg>
+                <span class="pasr-nav-dot" id="bottomNavRewardsDot" aria-hidden="true"></span>
             </div>
-            <span class="pasr-bottom-nav-label">Apni Dukan</span>
+            <span class="pasr-bottom-nav-label">Rewards</span>
         </a>
 
         <!-- 4. Services (Icons.build_outlined / Icons.build) -->
@@ -179,8 +201,8 @@
             const items = document.querySelectorAll('.pasr-bottom-nav-item');
             items.forEach(el => el.classList.remove('active'));
 
-            if (path.includes('apni-dukan') || path.includes('apnidukan') || path.includes('6ab128a35020dce6540c1cd9') || search.includes('cat=grocery') || (path.startsWith('/shops') && search.includes('grocery'))) {
-                document.getElementById('bottomNavApniDukan')?.classList.add('active');
+            if (path.startsWith('/rewards')) {
+                document.getElementById('bottomNavRewards')?.classList.add('active');
             } else if (path === '/' || path === '/home') {
                 document.getElementById('bottomNavHome')?.classList.add('active');
             } else if (path.startsWith('/shops') || path.startsWith('/shop')) {
@@ -192,10 +214,45 @@
             }
         }
 
+        function setRewardsDot(count) {
+            const dot = document.getElementById('bottomNavRewardsDot');
+            if (!dot) return;
+            dot.classList.toggle('visible', Number(count) > 0);
+        }
+
+        async function checkRewardsBadge() {
+            if (document.body?.dataset?.loggedIn !== 'true') {
+                setRewardsDot(0);
+                return;
+            }
+            try {
+                const res = await fetch('/api/rewards/my-cards', {
+                    credentials: 'same-origin',
+                    headers: { 'Accept': 'application/json' }
+                });
+                if (!res.ok) return;
+                const data = await res.json();
+                if (data && data.success) {
+                    const count = data.counts?.unscratched ?? (data.unscratched || []).length;
+                    setRewardsDot(count);
+                }
+            } catch (_) {}
+        }
+
+        window.addEventListener('pasr:rewards-updated', (e) => {
+            if (e && e.detail && typeof e.detail.unscratchedCount === 'number') {
+                setRewardsDot(e.detail.unscratchedCount);
+            }
+        });
+
         if (document.readyState === 'loading') {
-            document.addEventListener('DOMContentLoaded', updateActiveBottomNav);
+            document.addEventListener('DOMContentLoaded', () => {
+                updateActiveBottomNav();
+                checkRewardsBadge();
+            });
         } else {
             updateActiveBottomNav();
+            checkRewardsBadge();
         }
     })();
 </script>

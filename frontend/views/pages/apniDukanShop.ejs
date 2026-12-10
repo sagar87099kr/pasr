@@ -1159,28 +1159,34 @@
         try {
             const res = await fetch('/api/cart/add', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                credentials: 'same-origin',
+                headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
                 body: JSON.stringify({
                     itemId: itemId,
                     itemName: itemName,
                     price: price,
                     itemImage: itemImage,
-                    shopId: '<%= shop._id %>',
-                    shopName: '<%= shop.shopName || "Apni Dukan" %>',
+                    shopId: <%- JSON.stringify(String(shop._id)) %>,
+                    shopName: <%- JSON.stringify(shop.shopName || "Apni Dukan") %>,
                     quantity: 1
                 })
             });
-            const data = await res.json();
-            if (data.success) {
+            const data = await res.json().catch(() => ({}));
+            if (res.ok && data.success) {
                 const bar = document.getElementById('qcCartBar');
                 if (bar) {
                     bar.style.display = 'flex';
                     document.getElementById('qcCartCount').innerText = 'Added to Cart ✓';
                     document.getElementById('qcCartTotal').innerText = '₹' + price;
                 }
+            } else if (res.status === 401) {
+                window.location.href = '/alreadyLogin?redirect=' + encodeURIComponent(window.location.pathname);
+            } else {
+                alert(data.message || 'Could not add item to cart');
             }
         } catch (e) {
             console.error(e);
+            alert('Network error. Please try again.');
         }
     }
 </script>

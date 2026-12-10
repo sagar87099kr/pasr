@@ -3,6 +3,7 @@ const Shop = require("../data/shops");
 const distanceUtil = require("../utils/distance");
 const chargeUtil = require("../utils/deliveryCharge");
 const FreeDeliveryUsage = require("../data/freeDeliveryUsage");
+const { isSizeEnabledCategory } = require("../utils/sizeHelpers");
 
 // Initialize cart if it doesn't exist
 const initCart = (req) => {
@@ -25,8 +26,9 @@ module.exports.addToCart = async (req, res, next) => {
     try {
         initCart(req);
 
-        const { itemId, quantity, itemImage, shopName } = req.body;
+        const { itemId, quantity, itemImage, shopName, selectedSize } = req.body;
         const parsedQuantity = parseInt(quantity || 1, 10);
+        const cleanSelectedSize = String(selectedSize || "").trim();
 
         if (parsedQuantity <= 0) {
             return res.status(400).json({ success: false, message: "Quantity must be greater than zero." });
@@ -52,7 +54,7 @@ module.exports.addToCart = async (req, res, next) => {
             return res.status(404).json({ success: false, message: "Item not found." });
         }
 
-        let shopId, finalShopName, shopUpiId, shopOwnerUsername, bazaarName, shopLocation;
+        let shopId, finalShopName, shopUpiId, shopOwnerUsername, bazaarName, shopLocation, shopCategory;
 
         if (isProduct) {
             shopId = item.owner._id.toString();
@@ -61,6 +63,7 @@ module.exports.addToCart = async (req, res, next) => {
             shopOwnerUsername = item.owner.username;
             bazaarName = item.bazaar ? item.bazaar.bazaarName : null;
             shopLocation = null; // Products might not have a strict location field on owner
+            shopCategory = '';
         } else {
             if (!item.shop) {
                 return res.status(404).json({ success: false, message: "Shop associated with this item not found." });
@@ -71,6 +74,7 @@ module.exports.addToCart = async (req, res, next) => {
             shopOwnerUsername = item.shop.owner ? item.shop.owner.username : null;
             bazaarName = item.shop.bazaar ? item.shop.bazaar.bazaarName : null;
             shopLocation = item.shop.location || null;
+            shopCategory = item.shop.category || '';
         }
 
         const cart = req.session.cart;
@@ -100,7 +104,54 @@ module.exports.addToCart = async (req, res, next) => {
             }
         }
 
-        const existingItemIndex = cart.items.findIndex(i => i.itemId === itemId);
+        const existingItemIndex = cart.items.findIndex(
+            i => String(i.itemId) === String(itemId) && String(i.selectedSize || "") === cleanSelectedSize
+        );
+        const existingQty = existingItemIndex > -1 ? cart.items[existingItemIndex].quantity : 0;
+        const totalRequestedQty = existingQty + parsedQuantity;
+
+        // Per-size stock & category checks for regular shop items
+        if (!isProduct) {
+            const hasTrackedSizes = Array.isArray(item.sizeStock) && item.sizeStock.length > 0;
+            const isSizedShop = item.shop && isSizeEnabledCategory(item.shop.category);
+            const hasLegacySizes = isSizedShop && Array.isArray(item.sizes) && item.sizes.length > 0;
+
+            if (hasTrackedSizes) {
+                if (!cleanSelectedSize) {
+                    return res.status(400).json({ success: false, message: "Please select a size before adding to cart." });
+                }
+                const sizeEntry = item.sizeStock.find(s => s.size === cleanSelectedSize);
+                if (!sizeEntry) {
+                    return res.status(400).json({ success: false, message: `Size "${cleanSelectedSize}" is not available for this product.` });
+                }
+                if (sizeEntry.stock < totalRequestedQty) {
+                    return res.status(400).json({
+                        success: false,
+                        message: sizeEntry.stock <= 0
+                            ? `Size "${cleanSelectedSize}" is currently out of stock.`
+                            : `Only ${sizeEntry.stock} unit(s) available in size "${cleanSelectedSize}".`
+                    });
+                }
+            } else if (hasLegacySizes) {
+                if (!cleanSelectedSize) {
+                    return res.status(400).json({ success: false, message: "Please select a size before adding to cart." });
+                }
+                if (!item.sizes.includes(cleanSelectedSize)) {
+                    return res.status(400).json({ success: false, message: `Size "${cleanSelectedSize}" is not available for this product.` });
+                }
+                if (item.quantity < totalRequestedQty) {
+                    return res.status(400).json({
+                        success: false,
+                        message: item.quantity <= 0 ? "This product is currently out of stock." : `Only ${item.quantity} unit(s) available in stock.`
+                    });
+                }
+            } else if (item.quantity < totalRequestedQty) {
+                return res.status(400).json({
+                    success: false,
+                    message: item.quantity <= 0 ? "This product is currently out of stock." : `Only ${item.quantity} unit(s) available in stock.`
+                });
+            }
+        }
 
         // Calculate actual price after discount
         let originalPrice = item.price;
@@ -133,15 +184,21 @@ module.exports.addToCart = async (req, res, next) => {
             cart.items[existingItemIndex].price = actualPrice;
             cart.items[existingItemIndex].originalPrice = originalPrice;
         } else {
+            const { isFoodShopCategory, isFoodOrderItem } = require("../utils/deliveryPricing");
+            const itemIsFood = isFoodShopCategory(shopCategory) || isFoodOrderItem({ itemCategory: category, shopCategory });
             cart.items.push({
                 itemId: item._id,
                 name: isProduct ? item.productName : item.name,
                 price: actualPrice,
                 originalPrice: originalPrice,
                 quantity: parsedQuantity,
+                selectedSize: cleanSelectedSize,
                 image: itemImage || (isProduct ? (item.productImage[0] ? item.productImage[0].url : '') : (item.img && item.img.url ? item.img.url : '')),
                 shopId: shopId,
                 shopName: finalShopName,
+                shopCategory: shopCategory,
+                itemCategory: category || '',
+                isFoodOrder: itemIsFood,
                 shopUpiId: shopUpiId,
                 shopOwnerUsername: shopOwnerUsername,
                 bazaarName: bazaarName,
@@ -168,29 +225,65 @@ module.exports.addToCart = async (req, res, next) => {
 };
 
 // View Cart
-module.exports.viewCart = (req, res) => {
+module.exports.viewCart = async (req, res) => {
     console.log("[CART] Viewing cart. Current session ID:", req.sessionID);
     console.log("[CART] Before initCart:", req.session.cart ? JSON.stringify(req.session.cart.items.length) + " items" : "No cart");
     initCart(req);
     console.log("[CART] After initCart:", JSON.stringify(req.session.cart, null, 2));
-    
+
+    const { isFoodShopCategory, isFoodOrderItem } = require("../utils/deliveryPricing");
+    const mongoose = require("mongoose");
+    const foodShopIdSet = new Set();
+
+    try {
+        const items = req.session.cart?.items || [];
+        const uniqueShopIds = [...new Set(items.map(i => i.shopId).filter(id => id && mongoose.Types.ObjectId.isValid(String(id))))];
+        if (uniqueShopIds.length > 0) {
+            const shops = await Shop.find({ _id: { $in: uniqueShopIds } }).select('category').lean();
+            const catByShop = {};
+            shops.forEach(s => { catByShop[String(s._id)] = s.category || ''; });
+            items.forEach(item => {
+                const sCat = item.shopCategory || catByShop[String(item.shopId)] || '';
+                if (!item.shopCategory && sCat) item.shopCategory = sCat;
+                const itemIsFood = Boolean(item.isFoodOrder) || isFoodShopCategory(sCat) || isFoodOrderItem(item);
+                item.isFoodOrder = itemIsFood;
+                if (itemIsFood && item.shopId) {
+                    foodShopIdSet.add(String(item.shopId));
+                }
+            });
+        }
+    } catch (err) {
+        console.warn("[CART] Could not enrich food metadata:", err.message);
+    }
+
+    const foodShopIds = [...foodShopIdSet];
+
     if (req.xhr || (req.headers.accept && req.headers.accept.includes('application/json'))) {
         const coins = req.user && req.user.coins ? req.user.coins : 0;
         const isPrepaidOnly = req.user ? req.user.isPrepaidOnly : false;
-        return res.json({ success: true, cart: req.session.cart, coins: coins, isPrepaidOnly: isPrepaidOnly });
+        return res.json({ success: true, cart: req.session.cart, foodShopIds, coins: coins, isPrepaidOnly: isPrepaidOnly });
     }
     
     // Render an EJS page
-    res.render("pages/cart", { cart: req.session.cart });
+    res.render("pages/cart", { cart: req.session.cart, foodShopIds });
 };
 
 // Remove item from cart
 module.exports.removeFromCart = (req, res) => {
     initCart(req);
     const { itemId } = req.params;
+    const rawSize = req.query.selectedSize !== undefined ? req.query.selectedSize : req.body?.selectedSize;
+    const hasSizeFilter = rawSize !== undefined;
+    const cleanSize = String(rawSize || "").trim();
 
     const cart = req.session.cart;
-    cart.items = cart.items.filter(i => String(i.itemId) !== String(itemId));
+    if (hasSizeFilter) {
+        cart.items = cart.items.filter(
+            i => !(String(i.itemId) === String(itemId) && String(i.selectedSize || "") === cleanSize)
+        );
+    } else {
+        cart.items = cart.items.filter(i => String(i.itemId) !== String(itemId));
+    }
 
     // Clear shopId if cart is completely empty
     if (cart.items.length === 0) {
@@ -205,22 +298,49 @@ module.exports.removeFromCart = (req, res) => {
 };
 
 // Update item quantity in cart
-module.exports.updateQuantity = (req, res) => {
+module.exports.updateQuantity = async (req, res) => {
     initCart(req);
     const { itemId } = req.params;
     const { action } = req.body; // 'increase' or 'decrease'
+    const rawSize = req.body?.selectedSize !== undefined ? req.body.selectedSize : req.query?.selectedSize;
+    const hasSizeFilter = rawSize !== undefined;
+    const cleanSize = String(rawSize || "").trim();
 
     const cart = req.session.cart;
-    const itemIndex = cart.items.findIndex(i => String(i.itemId) === String(itemId));
+    const itemIndex = cart.items.findIndex(i =>
+        String(i.itemId) === String(itemId) &&
+        (!hasSizeFilter || String(i.selectedSize || "") === cleanSize)
+    );
 
     if (itemIndex > -1) {
+        const targetItem = cart.items[itemIndex];
         if (action === 'increase') {
-            cart.items[itemIndex].quantity += 1;
+            const dbItem = await Item.findById(itemId).select("quantity sizeStock").lean();
+            if (dbItem) {
+                const nextQty = targetItem.quantity + 1;
+                if (Array.isArray(dbItem.sizeStock) && dbItem.sizeStock.length > 0 && targetItem.selectedSize) {
+                    const sizeEntry = dbItem.sizeStock.find(s => s.size === targetItem.selectedSize);
+                    const available = sizeEntry ? sizeEntry.stock : 0;
+                    if (nextQty > available) {
+                        return res.status(400).json({
+                            success: false,
+                            message: available <= 0
+                                ? `Size "${targetItem.selectedSize}" is out of stock.`
+                                : `Only ${available} unit(s) available in size "${targetItem.selectedSize}".`
+                        });
+                    }
+                } else if (nextQty > dbItem.quantity) {
+                    return res.status(400).json({
+                        success: false,
+                        message: `Only ${dbItem.quantity} unit(s) available in stock.`
+                    });
+                }
+            }
+            targetItem.quantity += 1;
         } else if (action === 'decrease') {
-            cart.items[itemIndex].quantity -= 1;
-            if (cart.items[itemIndex].quantity <= 0) {
-                // Remove item entirely
-                cart.items = cart.items.filter(i => i.itemId !== itemId);
+            targetItem.quantity -= 1;
+            if (targetItem.quantity <= 0) {
+                cart.items.splice(itemIndex, 1);
             }
         }
 
@@ -288,6 +408,33 @@ module.exports.calculateDeliveryFee = async (req, res, next) => {
             return res.status(404).json({ success: false, message: "Shop location not found." });
         }
 
+        // Subtotal & items for THIS shop
+        const shopItems = cart.items.filter(i => String(i.shopId) === String(shopId));
+        const shopSubtotal = shopItems.reduce((acc, i) => acc + (i.price * i.quantity), 0);
+
+        const dbItems = await Item.find({ _id: { $in: shopItems.map(i => i.itemId) } })
+            .select('name itemCategory deliveryCategory deliveryType')
+            .lean();
+
+        const { calculateDeliveryPricing, evaluateDeliveryPolicy } = require("../utils/deliveryPricing");
+        const policy = evaluateDeliveryPolicy({
+            shop,
+            dbItems,
+            cartItems: shopItems,
+            subtotalAmount: shopSubtotal
+        });
+
+        // Food delivery minimum ₹100 rule (only for food categories, not other categories)
+        if (!policy.meetsMinimumOrder) {
+            return res.status(400).json({
+                success: false,
+                code: "MIN_FOOD_ORDER_REQUIRED",
+                minOrderAmount: policy.minOrderAmount,
+                subtotal: shopSubtotal,
+                message: policy.minOrderErrorMessage
+            });
+        }
+
         // distanceUtil expects (lat1, lon1, lat2, lon2, useGoogle)
         const distanceInKm = await distanceUtil.calculateDistance(
             parseFloat(lat), parseFloat(lng),
@@ -295,13 +442,13 @@ module.exports.calculateDeliveryFee = async (req, res, next) => {
             true
         );
 
-        // Time check (IST: 9 AM to 9 PM)
+        // Time check (IST: 9 AM to 9 PM for non-food orders; food orders deliver 24x7 with night charge after 9 PM)
         const currentUtc = new Date();
         const istOffset = 5.5 * 60 * 60 * 1000;
         const istDate = new Date(currentUtc.getTime() + istOffset);
         const istHour = istDate.getUTCHours();
         
-        if ((istHour < 9 || istHour >= 21) && req.user && String(req.user.username) !== '7979082525') {
+        if (!policy.isFoodOrder && (istHour < 9 || istHour >= 21) && req.user && String(req.user.username) !== '7979082525') {
             return res.status(400).json({ 
                 success: false, 
                 message: `Home Delivery is available from 9 AM to 9 PM. For orders outside these hours, please contact the shop owner directly.` 
@@ -316,16 +463,13 @@ module.exports.calculateDeliveryFee = async (req, res, next) => {
             });
         }
 
-        const { calculateDeliveryPricing } = require("../utils/deliveryPricing");
-        const pricing = calculateDeliveryPricing(distanceInKm);
+        const pricing = calculateDeliveryPricing(distanceInKm, null, {
+            isFoodOrder: policy.isFoodOrder,
+            isNightHours: policy.isNightHours
+        });
         
         let deliveryCharge = pricing.customerCharge;
         let customerChargeOptions = pricing.customerChargeOptions;
-
-        // Subtotal for THIS shop
-        const shopSubtotal = cart.items
-            .filter(i => i.shopId === shopId)
-            .reduce((acc, i) => acc + (i.price * i.quantity), 0);
 
         let isFirstOrder = false;
         if (req.user && req.user.username) {
@@ -333,8 +477,9 @@ module.exports.calculateDeliveryFee = async (req, res, next) => {
             if (!existing) isFirstOrder = true;
         }
 
-        // Offers (first order free delivery, threshold free delivery) are ONLY available within 5 km AND if shop allows free delivery
-        const shopAllowsFreeDelivery = !shop || shop.allowFreeDelivery !== false;
+        // Offers (first order free delivery, threshold free delivery) are ONLY available within 5 km
+        // AND NEVER allowed for food categories or quick/ice-cream items
+        const shopAllowsFreeDelivery = policy.allowFreeDelivery;
         const isEligibleForOffers = distanceInKm <= 5.0 && shopAllowsFreeDelivery;
         const effectiveIsFirstOrder = isEligibleForOffers && isFirstOrder;
 
@@ -352,6 +497,10 @@ module.exports.calculateDeliveryFee = async (req, res, next) => {
             distance: distanceInKm.toFixed(1),
             deliveryCharge,
             effectiveDeliveryCharge,
+            ratePerKm: pricing.ratePerKm,
+            nightCharge: pricing.nightCharge,
+            isFoodOrder: policy.isFoodOrder,
+            isNightHours: policy.isNightHours,
             platformFee,
             customerChargeOptions,
             isFirstOrder: effectiveIsFirstOrder,

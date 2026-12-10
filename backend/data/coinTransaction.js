@@ -5,7 +5,8 @@ const coinTransactionSchema = new Schema({
     customer: {
         type: Schema.Types.ObjectId,
         ref: "Customer",
-        required: true,
+        required: false,
+        default: null,
         index: true
     },
     customerPhone: {

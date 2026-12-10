@@ -2,7 +2,7 @@ const Order = require("../data/order");
 const Shop = require("../data/shops");
 const distanceUtil = require("../utils/distance");
 const chargeUtil = require("../utils/deliveryCharge");
-const { calculateDeliveryPricing } = require("../utils/deliveryPricing");
+const { calculateDeliveryPricing, evaluateDeliveryPolicy } = require("../utils/deliveryPricing");
 const otpUtil = require("../utils/otpGenerator");
 const { createNotification } = require("../utils/notificationHelper");
 const FreeDeliveryUsage = require("../data/freeDeliveryUsage");
@@ -134,31 +134,59 @@ module.exports.checkoutOrder = async (req, res, next) => {
             }
         }
 
-        // 2. ATOMIC INVENTORY CHECK & UPDATE
+        // Pre-fetch item metadata & enforce food delivery minimum ₹100 BEFORE decrementing inventory
         const Item = require("../data/item");
+        const subtotalAmount = shopItems.reduce((acc, item) => acc + (item.price * item.quantity), 0);
+        const dbItems = await Item.find({ _id: { $in: shopItems.map(i => i.itemId) } })
+            .select("name itemCategory deliveryCategory deliveryType")
+            .lean();
+
+        const deliveryPolicy = evaluateDeliveryPolicy({
+            shop,
+            dbItems,
+            cartItems: shopItems,
+            subtotalAmount
+        });
+
+        if (deliveryType === 'HOME_DELIVERY' && !deliveryPolicy.meetsMinimumOrder) {
+            return res.status(400).json({
+                success: false,
+                code: "MIN_FOOD_ORDER_REQUIRED",
+                minOrderAmount: deliveryPolicy.minOrderAmount,
+                subtotal: subtotalAmount,
+                message: deliveryPolicy.minOrderErrorMessage
+            });
+        }
+
+        // 2. ATOMIC INVENTORY CHECK & UPDATE
+        const { decrementItemInventory, revertInventoryUpdates } = require("../utils/sizeHelpers");
         const inventoryUpdates = [];
 
         for (let item of shopItems) {
-            const result = await Item.updateOne(
-                { _id: item.itemId, quantity: { $gte: item.quantity } },
-                { $inc: { quantity: -item.quantity } }
-            );
+            const decRes = await decrementItemInventory({
+                itemId: item.itemId,
+                qty: item.quantity,
+                selectedSize: item.selectedSize || '',
+                name: item.name
+            });
 
-            if (result.modifiedCount === 0) {
+            if (!decRes.ok) {
                 // Out of stock. Rollback any previously updated items in this order loop.
-                for (let revert of inventoryUpdates) {
-                    await Item.updateOne({ _id: revert.id }, { $inc: { quantity: revert.qty } });
-                }
+                await revertInventoryUpdates(inventoryUpdates);
                 return res.status(400).json({
                     success: false,
-                    message: `Item '${item.name}' is out of stock or quantity exceeds available inventory.`
+                    message: decRes.message
                 });
             }
-            inventoryUpdates.push({ id: item.itemId, qty: item.quantity, name: item.name });
+            inventoryUpdates.push({
+                id: item.itemId,
+                qty: item.quantity,
+                selectedSize: item.selectedSize || '',
+                name: item.name
+            });
         }
 
         // 3. Calculate amounts based on delivery type
-        const subtotalAmount = shopItems.reduce((acc, item) => acc + (item.price * item.quantity), 0);
         let deliveryCharge = 0;
         let distanceInKm = 0;
 
@@ -185,16 +213,15 @@ module.exports.checkoutOrder = async (req, res, next) => {
         } else {
             // HOME_DELIVERY: time, bazaar, location and distance logic
             
-            // 1. Time Restriction (9 AM to 9 PM IST)
+            // 1. Time Restriction (9 AM to 9 PM IST for non-food; food orders allowed at night with night charge)
             const now = new Date();
             const istOffsetMs = 5.5 * 60 * 60 * 1000;
             const nowIST = new Date(now.getTime() + istOffsetMs);
             const istH = nowIST.getUTCHours();
+            const isVIPUser = Boolean(req.user && String(req.user.username) === '7979082525');
             
-            if (istH < 9 || istH >= 21) {
-                for (let revert of inventoryUpdates) {
-                    await Item.updateOne({ _id: revert.id }, { $inc: { quantity: revert.qty } });
-                }
+            if (!deliveryPolicy.isFoodOrder && !isVIPUser && (istH < 9 || istH >= 21)) {
+                await revertInventoryUpdates(inventoryUpdates);
                 return res.status(400).json({ success: false, message: "Sorry we can deliver products only between 9 AM and 9 PM." });
             }
 
@@ -214,9 +241,7 @@ module.exports.checkoutOrder = async (req, res, next) => {
             }
 
             if (!cLoc || cLoc.length !== 2 || !isFinite(cLoc[0]) || !isFinite(cLoc[1])) {
-                for (let revert of inventoryUpdates) {
-                    await Item.updateOne({ _id: revert.id }, { $inc: { quantity: revert.qty } });
-                }
+                await revertInventoryUpdates(inventoryUpdates);
                 return res.status(400).json({ success: false, message: "Please select a valid delivery address to continue." });
             }
 
@@ -238,9 +263,7 @@ module.exports.checkoutOrder = async (req, res, next) => {
             }
 
             if (!sLoc) {
-                for (let revert of inventoryUpdates) {
-                    await Item.updateOne({ _id: revert.id }, { $inc: { quantity: revert.qty } });
-                }
+                await revertInventoryUpdates(inventoryUpdates);
                 return res.status(404).json({ success: false, message: "Shop or Seller location is unavailable." });
             }
 
@@ -254,9 +277,7 @@ module.exports.checkoutOrder = async (req, res, next) => {
 
             // Guard against NaN distance (can happen if Google Maps API fails and coords are borderline)
             if (!isFinite(distanceInKm) || isNaN(distanceInKm)) {
-                for (let revert of inventoryUpdates) {
-                    await Item.updateOne({ _id: revert.id }, { $inc: { quantity: revert.qty } });
-                }
+                await revertInventoryUpdates(inventoryUpdates);
                 return res.status(400).json({ success: false, message: "Could not calculate delivery distance. Please try again." });
             }
 
@@ -269,10 +290,8 @@ module.exports.checkoutOrder = async (req, res, next) => {
             const istDate = new Date(currentUtc.getTime() + istOffset);
             const istHour = istDate.getUTCHours();
             
-            if ((istHour < 9 || istHour >= 21) && req.user && String(req.user.username) !== '7979082525') {
-                for (let revert of inventoryUpdates) {
-                    await Item.updateOne({ _id: revert.id }, { $inc: { quantity: revert.qty } });
-                }
+            if (!deliveryPolicy.isFoodOrder && (istHour < 9 || istHour >= 21) && req.user && String(req.user.username) !== '7979082525') {
+                await revertInventoryUpdates(inventoryUpdates);
                 return res.status(400).json({ 
                     success: false, 
                     message: "Home Delivery is available from 9 AM to 9 PM. For orders outside these hours, please contact the shop owner directly." 
@@ -282,7 +301,10 @@ module.exports.checkoutOrder = async (req, res, next) => {
             let freeDeliveryThreshold = 150; // Fallback
             // Calculate Delivery Pricing metrics
             try {
-                const pricing = calculateDeliveryPricing(distanceInKm, selectedDeliveryCharge || null);
+                const pricing = calculateDeliveryPricing(distanceInKm, selectedDeliveryCharge || null, {
+                    isFoodOrder: deliveryPolicy.isFoodOrder,
+                    isNightHours: deliveryPolicy.isNightHours
+                });
                 deliveryCharge = pricing.customerCharge;
                 deliveryDistance = pricing.distance;
                 pasrCommission = pricing.pasrCommission;
@@ -301,9 +323,7 @@ module.exports.checkoutOrder = async (req, res, next) => {
                 }
 
             } catch (pricingError) {
-                for (let revert of inventoryUpdates) {
-                    await Item.updateOne({ _id: revert.id }, { $inc: { quantity: revert.qty } });
-                }
+                await revertInventoryUpdates(inventoryUpdates);
                 return res.status(400).json({ success: false, message: pricingError.message });
             }
 
@@ -318,8 +338,8 @@ module.exports.checkoutOrder = async (req, res, next) => {
                 deliveryAddress = `Near ${cLoc[1].toFixed(4)}, ${cLoc[0].toFixed(4)}`;
             }
 
-            // Free Delivery Logic: Offers only eligible within 5 km AND if shop allows free delivery
-            const shopAllowsFreeDelivery = !shop || shop.allowFreeDelivery !== false;
+            // Free Delivery Logic: Never available for food categories or quick/ice-cream items, and only within 5 km
+            const shopAllowsFreeDelivery = deliveryPolicy.allowFreeDelivery;
             const isEligibleForOffers = distanceInKm <= 5.0 && shopAllowsFreeDelivery;
             const effectiveIsFirstOrder = isEligibleForOffers && isFirstOrder;
 
@@ -337,7 +357,7 @@ module.exports.checkoutOrder = async (req, res, next) => {
 
         let platformFee = 0;
         if (deliveryType === 'HOME_DELIVERY') {
-            const shopAllowsFreeDelivery = !shop || shop.allowFreeDelivery !== false;
+            const shopAllowsFreeDelivery = deliveryPolicy.allowFreeDelivery;
             const isEligibleForOffers = distanceInKm <= 5.0 && shopAllowsFreeDelivery;
             const effectiveIsFirstOrder = isEligibleForOffers && isFirstOrder;
             platformFee = effectiveIsFirstOrder ? 0 : 5;
@@ -401,13 +421,9 @@ module.exports.checkoutOrder = async (req, res, next) => {
 
         // Determine Delivery Priority based on items' deliveryCategory
         let deliveryPriority = 'GREEN';
-        if (shopItems.length > 0) {
-            const Item = require("../data/item");
-            const dbItems = await Item.find({ _id: { $in: shopItems.map(i => i.itemId) } });
-            for (let it of dbItems) {
-                if (it.deliveryCategory === 'quick') deliveryPriority = 'RED';
-                else if (it.deliveryCategory === 'fast' && deliveryPriority !== 'RED') deliveryPriority = 'YELLOW';
-            }
+        for (let it of dbItems) {
+            if (it.deliveryCategory === 'quick') deliveryPriority = 'RED';
+            else if (it.deliveryCategory === 'fast' && deliveryPriority !== 'RED') deliveryPriority = 'YELLOW';
         }
 
         // Create Order Document
@@ -1203,13 +1219,8 @@ module.exports.cancelOrder = async (req, res, next) => {
         }
 
         // Restock Inventory
-        const Item = require("../data/item");
-        for (let orderItem of lockedOrder.items) {
-            await Item.updateOne(
-                { _id: orderItem.itemId }, 
-                { $inc: { quantity: orderItem.quantity } }
-            );
-        }
+        const { revertInventoryUpdates: restoreOrderInventory } = require("../utils/sizeHelpers");
+        await restoreOrderInventory(lockedOrder.items);
 
         // Apply Cancellation Penalty
         const Customer = require("../data/customers");

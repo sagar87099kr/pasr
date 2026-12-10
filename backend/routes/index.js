@@ -294,6 +294,22 @@ router.get("/service", (req, res) => {
     });
 });
 
+// React Rewards & Scratch Cards Page
+router.get("/rewards", (req, res) => {
+    res.render("pages/reactRewards.ejs", {
+        containerClass: 'react-home-container',
+        useMaps: false,
+        useProfileCss: false,
+        useInsideCateCss: false,
+        seo: {
+            title: "Rewards & Scratch Cards - PASR",
+            description: "Scratch your PASR reward cards, view shop coin wallets, and track your loyalty discounts across local shops.",
+            keywords: "pasr rewards, scratch card, shop coins, cashback discounts, local shops pasr",
+            url: "https://www.pasr.in/rewards"
+        }
+    });
+});
+
 // The existing home route renamed to categories for fallback/navigation
 router.get("/categories", (req, res) => {
     res.render("pages/home.ejs", {

@@ -127,5 +127,6 @@ const productSchema = new Schema({
 productSchema.index({ geometry: '2dsphere' });
 productSchema.index({ categories: 1 });
 productSchema.index({ verified: 1 });
+productSchema.index({ owner: 1 });
 const Product = mongoose.model("Product", productSchema)
 module.exports = Product;

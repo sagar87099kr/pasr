@@ -154,68 +154,14 @@ cron.schedule('*/15 * * * *', async () => {
 console.log('[Cron] Review Notification Job initialized (Every 15 mins).');
 
 // Rewards & Coin Expiry Engine
-// Runs every hour to check for expired coin batches and scratch cards
-cron.schedule('0 * * * *', async () => {
+// Runs every 5 minutes to expire overdue coin batches and scratch cards promptly
+cron.schedule('*/5 * * * *', async () => {
     try {
-        const now = new Date();
-        const CoinTransaction = require('../data/coinTransaction');
-        const ShopCoinBalance = require('../data/shopCoinBalance');
-        const ScratchCard = require('../data/scratchCard');
-        const ScratchCardCampaign = require('../data/scratchCardCampaign');
+        const { expireOverdueRewards } = require('./rewardExpiry');
+        const { expiredCount } = await expireOverdueRewards();
 
-        // 1. Expire unrevealed scratch cards past cardExpiresAt
-        await ScratchCard.updateMany(
-            { status: 'UNSCRATCHED', cardExpiresAt: { $lt: now } },
-            { $set: { status: 'EXPIRED' } }
-        );
-
-        // 2. Find unexpired coin batches that have passed expiresAt
-        const expiredBatches = await CoinTransaction.find({
-            type: 'CREDIT_SCRATCH',
-            isExpired: false,
-            remainingCoins: { $gt: 0 },
-            expiresAt: { $lt: now }
-        });
-
-        for (let batch of expiredBatches) {
-            const coinsToExpire = batch.remainingCoins;
-            batch.remainingCoins = 0;
-            batch.isExpired = true;
-            await batch.save();
-
-            // Deduct from activeCoins in ShopCoinBalance
-            await ShopCoinBalance.updateOne(
-                { customer: batch.customer, shop: batch.shop },
-                {
-                    $inc: {
-                        activeCoins: -coinsToExpire,
-                        totalExpired: coinsToExpire
-                    },
-                    $set: { lastUpdated: now }
-                }
-            );
-
-            // Log EXPIRED transaction
-            await CoinTransaction.create({
-                customer: batch.customer,
-                customerPhone: batch.customerPhone,
-                shop: batch.shop,
-                type: 'EXPIRED',
-                coins: coinsToExpire,
-                coinName: batch.coinName,
-                description: `${coinsToExpire} coins expired after validity period`,
-                isExpired: true
-            });
-
-            // Update campaign stats
-            await ScratchCardCampaign.updateOne(
-                { shop: batch.shop },
-                { $inc: { totalCoinsExpired: coinsToExpire } }
-            );
-        }
-
-        if (expiredBatches.length > 0) {
-            console.log(`[Cron] Expired ${expiredBatches.length} coin batches successfully.`);
+        if (expiredCount > 0) {
+            console.log(`[Cron] Expired ${expiredCount} overdue coin batches successfully.`);
         }
     } catch (e) {
         console.error('[Cron] Error processing Coin Expirations:', e);
@@ -225,5 +171,5 @@ cron.schedule('0 * * * *', async () => {
     timezone: "Asia/Kolkata"
 });
 
-console.log('[Cron] Rewards & Coin Expiry Engine initialized (Hourly).');
+console.log('[Cron] Rewards & Coin Expiry Engine initialized (Every 5 mins).');
 

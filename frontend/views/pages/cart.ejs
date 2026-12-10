@@ -521,6 +521,11 @@
                                             <div class="cart-item-details">
                                                 <div class="cart-item-title">
                                                     <%= item.name %>
+                                                    <% if (item.selectedSize) { %>
+                                                        <span style="display: inline-block; margin-left: 6px; padding: 2px 8px; border-radius: 6px; font-size: 0.72rem; font-weight: 800; background: #eef2ff; color: #3730a3; border: 1px solid #c7d2fe;">
+                                                            Size: <%= item.selectedSize %>
+                                                        </span>
+                                                    <% } %>
                                                 </div>
                                                 <% 
                                                 const dCat = item.deliveryCategory || item.deliveryMode || item.deliveryType || '';
@@ -576,17 +581,17 @@
                                             <div class="cart-item-actions">
                                                 <div class="cart-qty-controls">
                                                     <button class="cart-qty-btn update-qty-btn" data-action="decrease"
-                                                        data-itemid="<%= item.itemId %>"><i
+                                                        data-itemid="<%= item.itemId %>" data-size="<%= item.selectedSize || '' %>"><i
                                                             class="fa-solid fa-minus"></i></button>
                                                     <span class="cart-qty-value">
                                                         <%= item.quantity %>
                                                     </span>
                                                     <button class="cart-qty-btn update-qty-btn" data-action="increase"
-                                                        data-itemid="<%= item.itemId %>"><i
+                                                        data-itemid="<%= item.itemId %>" data-size="<%= item.selectedSize || '' %>"><i
                                                             class="fa-solid fa-plus"></i></button>
                                                 </div>
                                                 <button class="cart-remove-btn delete-item-btn" title="Remove"
-                                                    data-itemid="<%= item.itemId %>">
+                                                    data-itemid="<%= item.itemId %>" data-size="<%= item.selectedSize || '' %>">
                                                     <i class="fa-solid fa-trash"></i>
                                                 </button>
                                             </div>
@@ -615,7 +620,9 @@
                                         const nowIST = new Date(now.getTime() + istOffsetMs);
                                         const istH = nowIST.getUTCHours();
                                         const isVIPUser = (typeof currUser !== 'undefined' && currUser && String(currUser.username) === '7979082525');
-                                        const canHomeDeliver = isVIPUser || (istH >= 9 && istH < 21);
+                                        const isNightIST = (istH < 9 || istH >= 21);
+                                        const isFoodGroup = (typeof foodShopIds !== 'undefined' && Array.isArray(foodShopIds) && foodShopIds.includes(String(shopId))) || group.items.some(i => i.isFoodOrder === true);
+                                        const canHomeDeliver = isVIPUser || isFoodGroup || !isNightIST;
                                     %>
                                     <div class="delivery-type-toggle">
                                         <button class="delivery-opt-btn <%= !canHomeDeliver ? 'active' : '' %>" data-shopid="<%= shopId %>"
@@ -628,6 +635,8 @@
                                             <span class="opt-icon">🚚</span> Home Delivery
                                             <% if (!canHomeDeliver) { %>
                                                 <div style="font-size: 10px; color: #dc2626; margin-top: 4px;">(Available 9 AM to 9 PM)</div>
+                                            <% } else if (isFoodGroup && isNightIST) { %>
+                                                <div style="font-size: 10px; color: #b45309; margin-top: 4px;">(Night Food Delivery: +₹10)</div>
                                             <% } %>
                                         </button>
                                     </div>
@@ -709,7 +718,7 @@
                                         </div>
 
                                         <div class="alert alert-warning mt-2 p-2" style="font-size: 13px; background-color: #fffbeb; border-color: #fef3c7; color: #92400e; border-radius: 8px;">
-                                            <i class="fa-solid fa-truck-fast me-1"></i> <strong>Home Delivery:</strong> Available from <strong>9 AM - 9 PM</strong> at <strong>₹5 per km</strong> from the Bazaar hub. For orders outside delivery hours, please contact the shop owner directly.
+                                            <i class="fa-solid fa-truck-fast me-1"></i> <strong>Home Delivery:</strong> <strong>₹5/km</strong> within 2 km. For <strong>Food Orders</strong>, beyond 2 km is <strong>₹10/km</strong> and night orders (<strong>9 PM - 9 AM</strong>) add <strong>₹10</strong>. Other categories deliver <strong>9 AM - 9 PM</strong>.
                                         </div>
                                     </div>
 
@@ -1236,7 +1245,10 @@
                         const data = await res.json();
 
                         if (res.ok) {
-                            subCard.querySelector('.delivery-dist').innerText = `(${data.distance} km)`;
+                            const extraDistInfo = (data.nightCharge && Number(data.nightCharge) > 0)
+                                ? ` • +₹${data.nightCharge} night fee`
+                                : '';
+                            subCard.querySelector('.delivery-dist').innerText = `(${data.distance} km${extraDistInfo})`;
 
                             const deliveryAmtEl = subCard.querySelector('.delivery-amt');
                             const originalPriceEl = subCard.querySelector('.delivery-original-price');
@@ -1440,7 +1452,7 @@
                 // --- Common Actions ---
                 document.querySelectorAll('.update-qty-btn').forEach(btn => {
                     btn.addEventListener('click', async function () {
-                        const itemId = this.dataset.itemid, action = this.dataset.action;
+                        const itemId = this.dataset.itemid, action = this.dataset.action, selectedSize = this.dataset.size || '';
 
                         // Pulse the circle immediately for feedback
                         const qtySpan = this.closest('.cart-qty-controls')?.querySelector('.cart-qty-value');
@@ -1453,17 +1465,23 @@
                         const res = await fetch(`/api/cart/update/${itemId}`, {
                             method: 'PUT',
                             headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ action })
+                            body: JSON.stringify({ action, selectedSize })
                         });
 
-                        if (res.ok) window.location.reload();
+                        if (res.ok) {
+                            window.location.reload();
+                        } else {
+                            const errData = await res.json().catch(() => ({}));
+                            if (errData.message) alert(errData.message);
+                        }
                     });
                 });
 
                 document.querySelectorAll('.delete-item-btn').forEach(btn => {
                     btn.addEventListener('click', async function () {
                         const itemId = this.dataset.itemid;
-                        const res = await fetch(`/api/cart/remove/${itemId}`, {
+                        const selectedSize = this.dataset.size || '';
+                        const res = await fetch(`/api/cart/remove/${itemId}?selectedSize=${encodeURIComponent(selectedSize)}`, {
                             method: 'DELETE',
                             headers: { 'Content-Type': 'application/json' }
                         });

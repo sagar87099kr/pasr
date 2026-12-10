@@ -33,7 +33,12 @@ const dbUrl = process.env.ATLAS_DB_URL || "mongodb://127.0.0.1:27017/pasr";
 
 const clientPromise = (async () => {
   try {
-    const conn = await mongoose.connect(dbUrl);
+    const conn = await mongoose.connect(dbUrl, {
+      maxPoolSize: 25,
+      minPoolSize: 2,
+      serverSelectionTimeoutMS: 5000,
+      socketTimeoutMS: 30000
+    });
     console.log("connected to databases (Atlas)");
     return conn.connection.getClient();
   } catch (err) {
@@ -224,6 +229,11 @@ let todayVisitsCache = { date: '', count: 0, lastFetched: 0 };
 
 // Global middleware
 app.use(async (req, res, next) => {
+  // Skip EJS-only navbar & visitor analytics DB overhead on JSON /api requests
+  if (req.path.startsWith('/api/')) {
+    return next();
+  }
+
   res.locals.success = req.flash("success");
   res.locals.danger = req.flash("danger");
   res.locals.error = req.flash("error");

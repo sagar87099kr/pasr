@@ -118,6 +118,18 @@ const shopSchema = new Schema({
         subscribedAt: {
             type: Date,
             default: null
+        },
+        hasUsedFreeTrial: {
+            type: Boolean,
+            default: false
+        },
+        lastOrderId: {
+            type: String,
+            default: null
+        },
+        lastAmountPaid: {
+            type: Number,
+            default: 0
         }
     }
 });
@@ -125,6 +137,7 @@ const shopSchema = new Schema({
 shopSchema.index({ geometry: '2dsphere' });
 shopSchema.index({ category: 1 });
 shopSchema.index({ verified: 1 });
+shopSchema.index({ owner: 1 });
 
 const Item = require("./item.js");
 const Review = require("./review.js");

@@ -12,6 +12,7 @@ const Notification = require("../data/notification.js");
 const Review = require("../data/review.js");
 const passport = require("passport");
 const { validatecustomer, saveRedirectUrl, isLogedin, isadmin, isLoggedOut } = require("../middeleware.js");
+const { linkPendingRewardsToCustomer } = require("../utils/rewardExpiry");
 const wrapAsync = require("../utils/wrapAsync.js");
 const userController = require("../controllers/user.js");
 const { forwardGeocode } = require("../utils/geocoder");
@@ -176,6 +177,7 @@ router.post("/customer/verify-otp", wrapAsync(async (req, res, next) => {
 
         const registeredUser = await Customer.register(newCustomer, pending.password);
         req.session.pendingSignup = null; // clear pending data
+        await linkPendingRewardsToCustomer(registeredUser._id, registeredUser.username).catch(() => {});
 
         req.login(registeredUser, (err) => {
             if (err) return next(err);
@@ -216,10 +218,11 @@ router.post("/alreadyLogin", saveRedirectUrl, (req, res, next) => {
         console.log("Login succeeded, logging user in...");
         require('fs').appendFileSync('debug.log', 'Login succeeded, logging user in...\n');
         // Login succeeded, log the user in
-        req.logIn(user, (err) => {
+        req.logIn(user, async (err) => {
             require('fs').appendFileSync('debug.log', 'req.logIn callback reached, err: ' + err + '\n');
             console.log("req.logIn callback reached, err:", err);
             if (err) return next(err);
+            await linkPendingRewardsToCustomer(user._id, user.username).catch(() => {});
 
             // Clear the failed attempts counter on success
             req.session.failedLoginAttempts = 0;
@@ -250,6 +253,7 @@ router.post("/api/auth/login", (req, res, next) => {
 
         req.logIn(user, async (err) => {
             if (err) return res.status(500).json({ success: false, message: "Internal Server Error" });
+            await linkPendingRewardsToCustomer(user._id, user.username).catch(() => {});
 
             let refCode = user.referralCode;
             if (!refCode) {
@@ -350,6 +354,7 @@ router.post("/api/auth/verify-otp", wrapAsync(async (req, res) => {
 
     const registeredUser = await Customer.register(newCustomer, pending.password);
     req.session.pendingSignup = null;
+    await linkPendingRewardsToCustomer(registeredUser._id, registeredUser.username).catch(() => {});
 
     req.logIn(registeredUser, (err) => {
         if (err) return res.status(500).json({ success: false, message: "Login failed after registration" });

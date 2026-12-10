@@ -106,6 +106,7 @@ const providerSchema = new Schema({
 });
 
 providerSchema.index({ geometry: '2dsphere' });
+providerSchema.index({ owner: 1 });
 const Provider = mongoose.model("Provider", providerSchema)
 module.exports = Provider;
 

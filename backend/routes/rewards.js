@@ -7,6 +7,7 @@ const ShopCoinBalance = require("../data/shopCoinBalance");
 const CoinTransaction = require("../data/coinTransaction");
 const Shop = require("../data/shops");
 const Customer = require("../data/customers");
+const { expireOverdueRewards, linkPendingRewardsToCustomer } = require("../utils/rewardExpiry");
 
 // Middleware to authenticate customer (supports Bearer JWT or Session)
 const authenticateCustomer = async (req, res, next) => {
@@ -49,6 +50,9 @@ router.get("/my-cards", authenticateCustomer, async (req, res) => {
     try {
         const customerId = req.user._id;
         const customerPhone = String(req.user.username || '').trim().replace(/\D/g, '').slice(-10);
+
+        await linkPendingRewardsToCustomer(customerId, customerPhone);
+        await expireOverdueRewards({ customerId, customerPhone });
 
         const now = new Date();
 
@@ -143,33 +147,64 @@ router.post("/scratch-cards/:id/reveal", authenticateCustomer, async (req, res) 
 
         const now = new Date();
         if (new Date(card.cardExpiresAt) < now) {
-            card.status = 'EXPIRED';
-            await card.save();
+            await ScratchCard.updateOne(
+                { _id: card._id, status: 'UNSCRATCHED' },
+                { $set: { status: 'EXPIRED' } }
+            );
             return res.status(400).json({ success: false, message: "This scratch card has expired." });
         }
 
-        // Mark as scratched
-        card.status = 'SCRATCHED';
-        card.scratchedAt = now;
-        card.customer = customerId; // Ensure linked to actual customer ID
-
         const coinExpiryDays = card.coinExpiryDays || 30;
         const coinExpiresAt = new Date(now.getTime() + coinExpiryDays * 24 * 60 * 60 * 1000);
-        card.coinExpiresAt = coinExpiresAt;
 
-        await card.save();
+        // Atomic transition UNSCRATCHED -> SCRATCHED so concurrent requests never double-credit
+        const updatedCard = await ScratchCard.findOneAndUpdate(
+            {
+                _id: card._id,
+                status: 'UNSCRATCHED',
+                cardExpiresAt: { $gte: now }
+            },
+            {
+                $set: {
+                    status: 'SCRATCHED',
+                    scratchedAt: now,
+                    customer: customerId,
+                    coinExpiresAt: coinExpiresAt
+                }
+            },
+            { new: true }
+        );
+
+        if (!updatedCard) {
+            const latest = await ScratchCard.findById(card._id).lean();
+            if (latest && latest.status === 'SCRATCHED') {
+                return res.json({
+                    success: true,
+                    alreadyScratched: true,
+                    rewardCoins: latest.rewardCoins,
+                    isBetterLuckNextTime: latest.isBetterLuckNextTime,
+                    coinName: latest.coinName,
+                    shopName: card.shop ? card.shop.shopName : '',
+                    scratchedAt: latest.scratchedAt,
+                    coinExpiresAt: latest.coinExpiresAt,
+                    coinExpiryDays: latest.coinExpiryDays || coinExpiryDays,
+                    rupeeEquivalent: ((latest.rewardCoins || 0) / 100).toFixed(2)
+                });
+            }
+            return res.status(400).json({ success: false, message: "This scratch card is no longer valid or has expired." });
+        }
 
         let creditedCoins = 0;
-        if (!card.isBetterLuckNextTime && card.rewardCoins > 0) {
-            creditedCoins = card.rewardCoins;
+        if (!updatedCard.isBetterLuckNextTime && updatedCard.rewardCoins > 0) {
+            creditedCoins = updatedCard.rewardCoins;
 
             // 1. Update ShopCoinBalance
-            const balance = await ShopCoinBalance.findOneAndUpdate(
+            await ShopCoinBalance.findOneAndUpdate(
                 { customer: customerId, shop: card.shop._id },
                 {
                     $setOnInsert: {
                         customerPhone: customerPhone,
-                        coinName: card.coinName || (card.shop.customCoinName || `${card.shop.shopName} Coins`)
+                        coinName: updatedCard.coinName || (card.shop.customCoinName || `${card.shop.shopName} Coins`)
                     },
                     $inc: {
                         activeCoins: creditedCoins,
@@ -188,9 +223,9 @@ router.post("/scratch-cards/:id/reveal", authenticateCustomer, async (req, res) 
                 type: 'CREDIT_SCRATCH',
                 coins: creditedCoins,
                 remainingCoins: creditedCoins,
-                coinName: card.coinName,
-                scratchCard: card._id,
-                description: `Reward won from scratch card (${card.billNumber ? 'Bill ' + card.billNumber : card.cardId})`,
+                coinName: updatedCard.coinName,
+                scratchCard: updatedCard._id,
+                description: `Reward won from scratch card (${updatedCard.billNumber ? 'Bill ' + updatedCard.billNumber : updatedCard.cardId})`,
                 expiresAt: coinExpiresAt,
                 isExpired: false
             });
@@ -216,11 +251,12 @@ router.post("/scratch-cards/:id/reveal", authenticateCustomer, async (req, res) 
         res.json({
             success: true,
             rewardCoins: creditedCoins,
-            isBetterLuckNextTime: card.isBetterLuckNextTime,
-            coinName: card.coinName,
+            isBetterLuckNextTime: updatedCard.isBetterLuckNextTime,
+            coinName: updatedCard.coinName,
             shopName: card.shop ? card.shop.shopName : '',
-            scratchedAt: card.scratchedAt,
-            coinExpiresAt: card.coinExpiresAt,
+            scratchedAt: updatedCard.scratchedAt,
+            coinExpiresAt: updatedCard.coinExpiresAt,
+            coinExpiryDays: updatedCard.coinExpiryDays || coinExpiryDays,
             rupeeEquivalent: (creditedCoins / 100).toFixed(2)
         });
 
@@ -236,6 +272,9 @@ router.get("/wallet", authenticateCustomer, async (req, res) => {
         const customerId = req.user._id;
         const customerPhone = String(req.user.username || '').trim().replace(/\D/g, '').slice(-10);
 
+        await linkPendingRewardsToCustomer(customerId, customerPhone);
+        await expireOverdueRewards({ customerId, customerPhone });
+
         const now = new Date();
         const sevenDaysLater = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
 
@@ -249,18 +288,23 @@ router.get("/wallet", authenticateCustomer, async (req, res) => {
         .populate('shop', 'shopName location shopImage category verified isVerified')
         .lean();
 
-        // Calculate expiring soon for each shop
+        // Calculate active unexpired batches & expiring soon for each shop
         const shopBalances = await Promise.all(balances.map(async (b) => {
-            const expiringBatches = await CoinTransaction.find({
-                customer: customerId,
+            const activeBatches = await CoinTransaction.find({
+                $or: [
+                    { customer: customerId },
+                    { customerPhone: customerPhone }
+                ],
                 shop: b.shop ? b.shop._id : b.shop,
                 type: 'CREDIT_SCRATCH',
                 isExpired: false,
                 remainingCoins: { $gt: 0 },
-                expiresAt: { $gte: now, $lte: sevenDaysLater }
-            }).select('remainingCoins expiresAt').lean();
+                expiresAt: { $gt: now }
+            }).select('remainingCoins expiresAt').sort({ expiresAt: 1 }).lean();
 
-            const expiringCoins = expiringBatches.reduce((acc, batch) => acc + batch.remainingCoins, 0);
+            const expiringCoins = activeBatches
+                .filter(batch => new Date(batch.expiresAt) <= sevenDaysLater)
+                .reduce((acc, batch) => acc + batch.remainingCoins, 0);
 
             return {
                 shopId: b.shop ? b.shop._id : b.shop,
@@ -273,7 +317,7 @@ router.get("/wallet", authenticateCustomer, async (req, res) => {
                 totalEarned: b.totalEarned || 0,
                 totalRedeemed: b.totalRedeemed || 0,
                 expiringCoinsNext7Days: expiringCoins,
-                nearestExpiry: expiringBatches.length > 0 ? expiringBatches[0].expiresAt : null
+                nearestExpiry: activeBatches.length > 0 ? activeBatches[0].expiresAt : null
             };
         }));
 

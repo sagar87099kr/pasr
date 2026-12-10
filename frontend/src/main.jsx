@@ -45,6 +45,7 @@ if (serviceMount) {
 
 // Mount Shop Detail Storefront Page
 import ShopDetailPage from './pages/ShopDetailPage';
+import RewardsPage from './pages/RewardsPage';
 const shopDetailMount = document.getElementById('react-shop-detail');
 if (shopDetailMount) {
   const root = createRoot(shopDetailMount);
@@ -52,4 +53,12 @@ if (shopDetailMount) {
   const isLoggedIn = shopDetailMount.dataset.isLoggedIn === 'true';
   const isOwner = shopDetailMount.dataset.isOwner === 'true';
   root.render(<ShopDetailPage shopId={shopId} isLoggedIn={isLoggedIn} isOwner={isOwner} />);
+}
+
+// Mount Rewards & Scratch Cards Page
+const rewardsMount = document.getElementById('react-rewards-page');
+if (rewardsMount) {
+  const root = createRoot(rewardsMount);
+  const isLoggedIn = rewardsMount.dataset.isLoggedIn === 'true';
+  root.render(<RewardsPage isLoggedIn={isLoggedIn} />);
 }

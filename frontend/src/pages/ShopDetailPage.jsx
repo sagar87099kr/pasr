@@ -41,7 +41,28 @@ export default function ShopDetailPage({ shopId, isLoggedIn, isOwner }) {
     // Item detail modal state
     const [selectedItem, setSelectedItem] = useState(null);
     const [itemQuantity, setItemQuantity] = useState(1);
+    const [selectedSize, setSelectedSize] = useState('');
     const [addingToCartId, setAddingToCartId] = useState(null);
+
+    const getSizeEntriesForItem = (item) => {
+        if (!item) return [];
+        if (Array.isArray(item.sizeStock) && item.sizeStock.length > 0) {
+            return item.sizeStock.map(s => ({ size: String(s.size), stock: Number(s.stock) || 0 }));
+        }
+        const shopCat = (shop?.category || '').trim().toLowerCase();
+        if ((shopCat === 'footwear' || shopCat === 'fashion') && Array.isArray(item.sizes) && item.sizes.length > 0) {
+            return item.sizes.map(sz => ({ size: String(sz), stock: Number(item.quantity) || 0 }));
+        }
+        return [];
+    };
+
+    const openQuickView = (item) => {
+        const sizeEntries = getSizeEntriesForItem(item);
+        const firstInStock = sizeEntries.find(s => s.stock > 0)?.size || '';
+        setSelectedItem(item);
+        setSelectedSize(firstInStock);
+        setItemQuantity(1);
+    };
 
     // Review form state
     const [reviewRating, setReviewRating] = useState(5);
@@ -100,14 +121,21 @@ export default function ShopDetailPage({ shopId, isLoggedIn, isOwner }) {
         try {
             const now = new Date();
             const istTime = new Date(now.getTime() + 5.5 * 60 * 60 * 1000);
-            const oh = parseInt(shop.openingTime.split(':')[0], 10);
-            const om = parseInt(shop.openingTime.split(':')[1], 10);
-            const ch = parseInt(shop.closingTime.split(':')[0], 10);
-            const cm = parseInt(shop.closingTime.split(':')[1], 10);
+            const [ohRaw, omRaw] = String(shop.openingTime).split(':');
+            const [chRaw, cmRaw] = String(shop.closingTime).split(':');
+            const oh = parseInt(ohRaw, 10);
+            const om = parseInt(omRaw, 10) || 0;
+            const ch = parseInt(chRaw, 10);
+            const cm = parseInt(cmRaw, 10) || 0;
+            if ([oh, om, ch, cm].some(Number.isNaN)) return true;
             const curMin = istTime.getUTCHours() * 60 + istTime.getUTCMinutes();
             const openMin = oh * 60 + om;
             const closeMin = ch * 60 + cm;
-            return curMin >= openMin && curMin < closeMin;
+            if (openMin === closeMin) return true;
+            if (closeMin > openMin) {
+                return curMin >= openMin && curMin < closeMin;
+            }
+            return curMin >= openMin || curMin < closeMin;
         } catch (e) {
             return true;
         }
@@ -160,20 +188,28 @@ export default function ShopDetailPage({ shopId, isLoggedIn, isOwner }) {
     }, [displayItems, selectedCategory, searchQuery]);
 
     // Add to cart handler
-    const handleAddToCart = async (e, item, qty = 1) => {
+    const handleAddToCart = async (e, item, qty = 1, chosenSize = '') => {
         e.stopPropagation();
         const itemId = item._id || item.id || (item.product && item.product._id);
-        if (!itemId) return;
+        if (!itemId) return false;
+
+        const sizeEntries = getSizeEntriesForItem(item);
+        const cleanSize = String(chosenSize || '').trim();
+        if (sizeEntries.length > 0 && !cleanSize) {
+            openQuickView(item);
+            return false;
+        }
 
         setAddingToCartId(itemId);
         try {
             const res = await fetch('/api/cart/add', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ itemId, quantity: qty })
+                credentials: 'same-origin',
+                headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+                body: JSON.stringify({ itemId, quantity: qty, selectedSize: cleanSize })
             });
-            const data = await res.json();
-            if (data.success) {
+            const data = await res.json().catch(() => ({}));
+            if (res.ok && data.success) {
                 const badge = document.querySelector('.cart-badge');
                 if (badge && data.cart && data.cart.items) {
                     badge.textContent = data.cart.items.length;
@@ -181,15 +217,20 @@ export default function ShopDetailPage({ shopId, isLoggedIn, isOwner }) {
                 }
                 setAddingToCartId('success-' + itemId);
                 setTimeout(() => setAddingToCartId(null), 1200);
+                return true;
             } else if (res.status === 401) {
-                window.location.href = `/alreadyLogin?redirect=/shops/${shopId}`;
+                window.location.href = `/alreadyLogin?redirect=${encodeURIComponent('/shops/' + shopId)}`;
+                return false;
             } else {
                 alert(data.message || 'Could not add to cart');
                 setAddingToCartId(null);
+                return false;
             }
         } catch (err) {
             console.error('Add to cart error:', err);
+            alert('Network error. Please try again.');
             setAddingToCartId(null);
+            return false;
         }
     };
 
@@ -922,7 +963,7 @@ export default function ShopDetailPage({ shopId, isLoggedIn, isOwner }) {
                             return (
                                 <div
                                     key={itemId || idx}
-                                    onClick={() => { setSelectedItem(item); setItemQuantity(1); }}
+                                    onClick={() => openQuickView(item)}
                                     className="hover-scale"
                                     style={{
                                         background: '#FFFFFF',
@@ -1011,6 +1052,30 @@ export default function ShopDetailPage({ shopId, isLoggedIn, isOwner }) {
                                         }}>
                                             {name}
                                         </h3>
+                                        {(() => {
+                                            const cardSizes = getSizeEntriesForItem(item).filter(s => s.stock > 0);
+                                            if (cardSizes.length === 0) return null;
+                                            return (
+                                                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px', marginBottom: '8px' }}>
+                                                    {cardSizes.slice(0, 4).map(s => (
+                                                        <span key={s.size} style={{
+                                                            fontSize: '10px',
+                                                            fontWeight: '700',
+                                                            padding: '2px 6px',
+                                                            borderRadius: '6px',
+                                                            background: '#EFF6FF',
+                                                            color: '#1E40AF',
+                                                            border: '1px solid #BFDBFE'
+                                                        }}>
+                                                            {s.size.replace(/^(Men|Women|Kids|Junior|Infant)\s+/i, '')}
+                                                        </span>
+                                                    ))}
+                                                    {cardSizes.length > 4 && (
+                                                        <span style={{ fontSize: '10px', fontWeight: '700', color: '#64748B' }}>+{cardSizes.length - 4}</span>
+                                                    )}
+                                                </div>
+                                            );
+                                        })()}
                                     </div>
 
                                     {/* Card Footer: Price & Add Button */}
@@ -1160,11 +1225,11 @@ export default function ShopDetailPage({ shopId, isLoggedIn, isOwner }) {
             {selectedItem && (
                 <div 
                     onClick={() => setSelectedItem(null)}
-                    style={{ position: 'fixed', inset: 0, zIndex: 1000, background: 'rgba(0,0,0,0.6)', backdropFilter: 'blur(4px)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px' }}
+                    style={{ position: 'fixed', inset: 0, zIndex: 1050, background: 'rgba(0,0,0,0.6)', backdropFilter: 'blur(4px)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px', paddingBottom: 'calc(16px + env(safe-area-inset-bottom, 0px))' }}
                 >
                     <div 
                         onClick={(e) => e.stopPropagation()}
-                        style={{ background: '#FFF', borderRadius: '24px', maxWidth: '440px', width: '100%', overflow: 'hidden', boxShadow: '0 20px 40px rgba(0,0,0,0.25)', position: 'relative' }}
+                        style={{ background: '#FFF', borderRadius: '24px', maxWidth: '440px', width: '100%', maxHeight: '90vh', overflowY: 'auto', WebkitOverflowScrolling: 'touch', boxShadow: '0 20px 40px rgba(0,0,0,0.25)', position: 'relative' }}
                     >
                         <button
                             onClick={() => setSelectedItem(null)}
@@ -1197,11 +1262,62 @@ export default function ShopDetailPage({ shopId, isLoggedIn, isOwner }) {
                                 const discount = selectedItem.discount || 0;
                                 const discountedPrice = discount > 0 ? Math.round(price * (1 - discount / 100)) : price;
                                 const desc = prod.description || selectedItem.description || 'Authentic quality product from ' + shop.shopName;
+                                const modalSizes = getSizeEntriesForItem(selectedItem);
+                                const activeSizeEntry = modalSizes.find(s => s.size === selectedSize);
+                                const maxQty = modalSizes.length > 0
+                                    ? (activeSizeEntry ? activeSizeEntry.stock : 0)
+                                    : (Number(selectedItem.quantity) || 99);
+                                const canAdd = isOpen && (modalSizes.length === 0 || (Boolean(selectedSize) && maxQty > 0));
 
                                 return (
                                     <>
                                         <h3 style={{ fontSize: '18px', fontWeight: '800', color: COLORS.TEXT_MAIN, margin: '0 0 6px 0' }}>{name}</h3>
-                                        <p style={{ fontSize: '13px', color: COLORS.TEXT_MUTED, margin: '0 0 16px 0', lineHeight: '1.4' }}>{desc}</p>
+                                        <p style={{ fontSize: '13px', color: COLORS.TEXT_MUTED, margin: '0 0 14px 0', lineHeight: '1.4' }}>{desc}</p>
+
+                                        {modalSizes.length > 0 && (
+                                            <div style={{ marginBottom: '16px' }}>
+                                                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
+                                                    <span style={{ fontSize: '12px', fontWeight: '800', color: '#334155', textTransform: 'uppercase', letterSpacing: '0.04em' }}>Select Size</span>
+                                                    {activeSizeEntry && (
+                                                        <span style={{ fontSize: '11px', fontWeight: '700', color: activeSizeEntry.stock > 0 ? '#15803D' : '#DC2626' }}>
+                                                            {activeSizeEntry.stock > 0 ? `${activeSizeEntry.stock} available in ${activeSizeEntry.size}` : 'Out of Stock'}
+                                                        </span>
+                                                    )}
+                                                </div>
+                                                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
+                                                    {modalSizes.map((entry) => {
+                                                        const isSel = selectedSize === entry.size;
+                                                        const disabled = entry.stock <= 0;
+                                                        return (
+                                                            <button
+                                                                key={entry.size}
+                                                                type="button"
+                                                                disabled={disabled}
+                                                                aria-pressed={isSel}
+                                                                onClick={() => {
+                                                                    setSelectedSize(entry.size);
+                                                                    setItemQuantity(q => Math.min(q, Math.max(1, entry.stock)));
+                                                                }}
+                                                                style={{
+                                                                    padding: '7px 12px',
+                                                                    borderRadius: '10px',
+                                                                    fontSize: '12px',
+                                                                    fontWeight: '700',
+                                                                    cursor: disabled ? 'not-allowed' : 'pointer',
+                                                                    border: isSel ? '2px solid #0F172A' : '1px solid #CBD5E1',
+                                                                    background: disabled ? '#F1F5F9' : (isSel ? '#0F172A' : '#FFFFFF'),
+                                                                    color: disabled ? '#94A3B8' : (isSel ? '#FFFFFF' : '#1E293B'),
+                                                                    textDecoration: disabled ? 'line-through' : 'none',
+                                                                    opacity: disabled ? 0.65 : 1
+                                                                }}
+                                                            >
+                                                                {entry.size}
+                                                            </button>
+                                                        );
+                                                    })}
+                                                </div>
+                                            </div>
+                                        )}
                                         
                                         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '20px' }}>
                                             <div>
@@ -1221,7 +1337,7 @@ export default function ShopDetailPage({ shopId, isLoggedIn, isOwner }) {
                                                 </button>
                                                 <span style={{ width: '32px', textAlign: 'center', fontWeight: '700', fontSize: '14px' }}>{itemQuantity}</span>
                                                 <button
-                                                    onClick={() => setItemQuantity(q => q + 1)}
+                                                    onClick={() => setItemQuantity(q => Math.min(maxQty || 99, q + 1))}
                                                     style={{ width: '32px', height: '32px', border: 'none', background: 'transparent', cursor: 'pointer', fontWeight: '700', fontSize: '16px' }}
                                                 >
                                                     +
@@ -1229,31 +1345,65 @@ export default function ShopDetailPage({ shopId, isLoggedIn, isOwner }) {
                                             </div>
                                         </div>
 
-                                        <button
-                                            disabled={!isOpen}
-                                            onClick={(e) => {
-                                                handleAddToCart(e, selectedItem, itemQuantity);
-                                                setSelectedItem(null);
-                                            }}
-                                            style={{
-                                                width: '100%',
-                                                padding: '14px',
-                                                borderRadius: '14px',
-                                                background: isOpen ? '#0F172A' : '#E2E8F0',
-                                                color: isOpen ? '#FFF' : '#94A3B8',
-                                                border: 'none',
-                                                fontWeight: '800',
-                                                fontSize: '14px',
-                                                cursor: isOpen ? 'pointer' : 'not-allowed',
-                                                display: 'flex',
-                                                alignItems: 'center',
-                                                justifyContent: 'center',
-                                                gap: '8px'
-                                            }}
-                                        >
-                                            <ShoppingBag style={{ width: '16px', height: '16px' }} />
-                                            {isOpen ? `Add ${itemQuantity} to Cart • ₹${discountedPrice * itemQuantity}` : 'Shop Closed'}
-                                        </button>
+                                        <div style={{ display: 'flex', gap: '10px', width: '100%' }}>
+                                            <button
+                                                type="button"
+                                                disabled={!canAdd}
+                                                onClick={async (e) => {
+                                                    const ok = await handleAddToCart(e, selectedItem, itemQuantity, selectedSize);
+                                                    if (ok) setSelectedItem(null);
+                                                }}
+                                                style={{
+                                                    flex: 1,
+                                                    padding: '14px 12px',
+                                                    borderRadius: '14px',
+                                                    background: canAdd ? '#0F172A' : '#E2E8F0',
+                                                    color: canAdd ? '#FFF' : '#94A3B8',
+                                                    border: 'none',
+                                                    fontWeight: '800',
+                                                    fontSize: '13px',
+                                                    cursor: canAdd ? 'pointer' : 'not-allowed',
+                                                    touchAction: 'manipulation',
+                                                    display: 'flex',
+                                                    alignItems: 'center',
+                                                    justifyContent: 'center',
+                                                    gap: '6px'
+                                                }}
+                                            >
+                                                <ShoppingBag style={{ width: '16px', height: '16px' }} />
+                                                {!isOpen
+                                                    ? 'Shop Closed'
+                                                    : (modalSizes.length > 0 && !selectedSize
+                                                        ? 'Out of Stock'
+                                                        : `Add • ₹${discountedPrice * itemQuantity}`)}
+                                            </button>
+                                            <button
+                                                type="button"
+                                                disabled={!canAdd}
+                                                onClick={async (e) => {
+                                                    const ok = await handleAddToCart(e, selectedItem, itemQuantity, selectedSize);
+                                                    if (ok) window.location.href = '/api/cart';
+                                                }}
+                                                style={{
+                                                    flex: 1,
+                                                    padding: '14px 12px',
+                                                    borderRadius: '14px',
+                                                    background: canAdd ? '#F59E0B' : '#E2E8F0',
+                                                    color: canAdd ? '#0F172A' : '#94A3B8',
+                                                    border: 'none',
+                                                    fontWeight: '800',
+                                                    fontSize: '13px',
+                                                    cursor: canAdd ? 'pointer' : 'not-allowed',
+                                                    touchAction: 'manipulation',
+                                                    display: 'flex',
+                                                    alignItems: 'center',
+                                                    justifyContent: 'center',
+                                                    gap: '6px'
+                                                }}
+                                            >
+                                                Buy Now
+                                            </button>
+                                        </div>
                                     </>
                                 );
                             })()}

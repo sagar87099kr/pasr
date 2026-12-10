@@ -15,19 +15,27 @@ const ScratchCardCampaign = require("../data/scratchCardCampaign");
 const ScratchCard = require("../data/scratchCard");
 const ShopCoinBalance = require("../data/shopCoinBalance");
 const CoinTransaction = require("../data/coinTransaction");
+const ShopStaff = require("../data/shopStaff");
+const StaffAttendance = require("../data/staffAttendance");
 const { upload, cloudinary } = require("../cloud_con");
 const orderBus = require("../events/eventBus");
+const { expireOverdueRewards } = require("../utils/rewardExpiry");
+const { isSizeEnabledCategory, normalizeSizeInventory, decrementItemInventory, revertInventoryUpdates } = require("../utils/sizeHelpers");
 
-// Verification and Subscription Gate Checker
-function checkShopMarketingAccess(shop) {
-    const isVerified = Boolean(shop && (shop.verified || shop.isVerified));
-    const isSubscribed = Boolean(
+// Subscription & Verification Gate Helpers
+function hasActiveSubscription(shop) {
+    return Boolean(
         shop &&
         shop.subscription &&
         shop.subscription.status === 'ACTIVE' &&
         shop.subscription.validUntil &&
         new Date(shop.subscription.validUntil) > new Date()
     );
+}
+
+function checkShopMarketingAccess(shop) {
+    const isVerified = Boolean(shop && (shop.verified || shop.isVerified));
+    const isSubscribed = hasActiveSubscription(shop);
     return {
         isVerified,
         isSubscribed,
@@ -36,6 +44,14 @@ function checkShopMarketingAccess(shop) {
             ? 'VERIFICATION_REQUIRED' 
             : (!isSubscribed ? 'SUBSCRIPTION_REQUIRED' : null)
     };
+}
+
+function sendSubscriptionRequired(res, featureLabel) {
+    return res.status(403).json({
+        success: false,
+        code: "SUBSCRIPTION_REQUIRED",
+        message: `Active PASR Partner Pro subscription required to use ${featureLabel}.`
+    });
 }
 
 // Middleware to verify JWT token
@@ -187,25 +203,29 @@ router.post("/partner/register-farmer", verifyToken, async (req, res) => {
 router.get("/partner/my-profiles", verifyToken, async (req, res) => {
     try {
         const userId = req.user._id;
-        const customer = await Customer.findById(userId);
+        const [customer, shops, products, providers] = await Promise.all([
+            Customer.findById(userId).select('username').lean(),
+            Shop.find({ owner: userId }).select('_id shopName category isFarmer shopImage location').lean(),
+            Product.find({ owner: userId }).select('_id productName categories productImage').lean(),
+            Provider.find({ owner: userId }).select('_id company name categories').lean()
+        ]);
         
         const profiles = [];
         
         // 1. Shops
-        const shops = await Shop.find({ owner: userId });
         shops.forEach(shop => {
-            if (shop.isFarmer) return; // Legacy farmers might be here, skip or handle separately
+            if (shop.isFarmer) return;
             profiles.push({
                 _id: shop._id,
                 type: 'Shop Owner',
                 category: shop.category || 'Retail',
                 businessName: shop.shopName,
+                location: shop.location || '',
                 image: shop.shopImage && shop.shopImage.length > 0 ? shop.shopImage[0].url : ''
             });
         });
 
         // 1b. Farmers (now saved as Products)
-        const products = await Product.find({ owner: userId });
         products.forEach(product => {
             profiles.push({
                 _id: product._id,
@@ -217,7 +237,6 @@ router.get("/partner/my-profiles", verifyToken, async (req, res) => {
         });
 
         // 2. Providers
-        const providers = await Provider.find({ owner: userId });
         providers.forEach(provider => {
             profiles.push({
                 _id: provider._id,
@@ -229,7 +248,9 @@ router.get("/partner/my-profiles", verifyToken, async (req, res) => {
 
         // 3. Delivery Partners
         if (customer && customer.username) {
-            const deliveryPartners = await DeliveryPartner.find({ phoneNumber: Number(customer.username) });
+            const deliveryPartners = await DeliveryPartner.find({ phoneNumber: Number(customer.username) })
+                .select('_id fullName')
+                .lean();
             deliveryPartners.forEach(dp => {
                 profiles.push({
                     _id: dp._id,
@@ -254,23 +275,110 @@ router.get("/shop/orders", verifyToken, async (req, res) => {
         if (!shopId) return res.status(400).json({ success: false, message: "Missing shopId" });
 
         // Ensure user owns this shop
-        const shop = await Shop.findOne({ _id: shopId, owner: req.user._id });
+        const shop = await Shop.findOne({ _id: shopId, owner: req.user._id }).select('_id').lean();
         if (!shop) return res.status(403).json({ success: false, message: "Forbidden" });
 
-        const orders = await Order.find({ shopId, $nor: [{ paymentType: 'PREPAID', paymentStatus: 'PENDING' }, { orderStatus: 'PENDING_PAYMENT' }] })
-            .populate("customerId")
-            .populate("deliveryPartnerId")
+        const limit = Math.min(500, Math.max(1, parseInt(req.query.limit, 10) || 150));
+
+        const orders = await Order.find({
+            shopId,
+            $nor: [{ paymentType: 'PREPAID', paymentStatus: 'PENDING' }, { orderStatus: 'PENDING_PAYMENT' }]
+        })
+            .select('-__v')
+            .populate("customerId", "name username")
+            .populate("deliveryPartnerId", "fullName phoneNumber")
             .populate({
                 path: "items.itemId",
-                populate: { path: "product" }
+                select: "name img.url product",
+                populate: { path: "product", select: "productName img.url productImage" }
             })
-            .sort({ createdAt: -1 });
-        const mappedOrders = orders.map(o => {
-            const obj = o.toObject();
-            obj.totalAmount = obj.subtotalAmount || obj.totalAmount;
-            return obj;
-        });
+            .sort({ createdAt: -1 })
+            .limit(limit)
+            .lean();
+
+        const mappedOrders = orders.map(obj => ({
+            ...obj,
+            totalAmount: obj.subtotalAmount || obj.totalAmount
+        }));
         res.json({ success: true, orders: mappedOrders });
+    } catch (e) {
+        res.status(500).json({ success: false, message: e.message });
+    }
+});
+
+// GET /api/shop/billing/history (Paginated POS Billing History - 10 per page)
+router.get("/shop/billing/history", verifyToken, async (req, res) => {
+    try {
+        const shopId = req.query.shopId;
+        const shop = await Shop.findOne({ _id: shopId, owner: req.user._id })
+            .select("shopName location phone contactNumber ownerPhone gstNumber bazaar")
+            .populate("bazaar", "name")
+            .lean();
+        if (!shop) return res.status(404).json({ success: false, message: "Shop not found" });
+
+        const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+        const limit = Math.min(50, Math.max(1, parseInt(req.query.limit, 10) || 10));
+        const skip = (page - 1) * limit;
+
+        const filter = {
+            shopId: shop._id,
+            orderId: /^PASR-(POS|HD)-/
+        };
+
+        const rawSearch = String(req.query.search || "").trim();
+        if (rawSearch) {
+            const escaped = rawSearch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            const rx = new RegExp(escaped, "i");
+            filter.$or = [
+                { orderId: rx },
+                { customerName: rx },
+                { customerPhone: rx }
+            ];
+        }
+
+        const [bills, totalCount] = await Promise.all([
+            Order.find(filter)
+                .sort({ createdAt: -1 })
+                .skip(skip)
+                .limit(limit)
+                .lean(),
+            Order.countDocuments(filter)
+        ]);
+
+        let scratchCardMap = {};
+        if (bills.length > 0) {
+            const cards = await ScratchCard.find({
+                order: { $in: bills.map(b => b._id) }
+            }).select("order cardId coinName").lean();
+            for (const c of cards) {
+                if (c.order) {
+                    scratchCardMap[String(c.order)] = {
+                        cardId: c.cardId,
+                        coinName: c.coinName
+                    };
+                }
+            }
+        }
+
+        const enrichedBills = bills.map(b => ({
+            ...b,
+            scratchCard: scratchCardMap[String(b._id)] || null
+        }));
+
+        res.json({
+            success: true,
+            bills: enrichedBills,
+            totalCount,
+            page,
+            limit,
+            hasMore: skip + enrichedBills.length < totalCount,
+            shopInfo: {
+                shopName: shop.shopName || "PASR Partner Store",
+                shopLocation: shop.location || (shop.bazaar && shop.bazaar.name) || "Local Bazaar",
+                shopPhone: shop.phone || shop.contactNumber || shop.ownerPhone || "",
+                shopGstNumber: shop.gstNumber && String(shop.gstNumber).trim() ? String(shop.gstNumber).trim() : null
+            }
+        });
     } catch (e) {
         res.status(500).json({ success: false, message: e.message });
     }
@@ -321,43 +429,106 @@ router.get("/shop/dashboard", verifyToken, async (req, res) => {
         const shopId = req.query.shopId;
         if (!shopId) return res.status(400).json({ success: false, message: "Missing shopId" });
 
-        const shop = await Shop.findOne({ _id: shopId, owner: req.user._id });
+        const shop = await Shop.findOne({ _id: shopId, owner: req.user._id }).select('_id').lean();
         if (!shop) return res.status(403).json({ success: false, message: "Forbidden" });
 
-        const startOfDay = new Date();
-        startOfDay.setHours(0, 0, 0, 0);
+        const now = new Date();
+        const istOffsetMs = 5.5 * 60 * 60 * 1000;
+        const nowIST = new Date(now.getTime() + istOffsetMs);
+        const startOfDay = new Date(Date.UTC(nowIST.getUTCFullYear(), nowIST.getUTCMonth(), nowIST.getUTCDate()) - istOffsetMs);
+        const startOfMonth = new Date(Date.UTC(nowIST.getUTCFullYear(), nowIST.getUTCMonth(), 1) - istOffsetMs);
 
-        const orders = await Order.find({ shopId, $nor: [{ paymentType: 'PREPAID', paymentStatus: 'PENDING' }, { orderStatus: 'PENDING_PAYMENT' }] });
-        
-        let todaysOrders = 0;
-        let pendingOrders = 0;
-        let readyForPickup = 0;
-        let cancelled = 0;
-        let delivered = 0;
-        let totalRevenue = 0;
+        const [aggResults, totalProductsCount] = await Promise.all([
+            Order.aggregate([
+                {
+                    $match: {
+                        shopId: shop._id,
+                        $nor: [{ paymentType: 'PREPAID', paymentStatus: 'PENDING' }, { orderStatus: 'PENDING_PAYMENT' }]
+                    }
+                },
+                {
+                    $group: {
+                        _id: null,
+                        todaysOrders: {
+                            $sum: {
+                                $cond: [
+                                    { $and: [{ $gte: ["$createdAt", startOfDay] }, { $ne: ["$orderStatus", "CANCELLED"] }] },
+                                    1,
+                                    0
+                                ]
+                            }
+                        },
+                        pendingOrders: {
+                            $sum: {
+                                $cond: [{ $in: ["$orderStatus", ['CREATED', 'ACCEPTED', 'PACKED', 'BROADCAST', 'ASSIGNED']] }, 1, 0]
+                            }
+                        },
+                        readyForPickup: {
+                            $sum: { $cond: [{ $eq: ["$orderStatus", "READY_FOR_DELIVERY"] }, 1, 0] }
+                        },
+                        cancelled: {
+                            $sum: { $cond: [{ $eq: ["$orderStatus", "CANCELLED"] }, 1, 0] }
+                        },
+                        delivered: {
+                            $sum: { $cond: [{ $in: ["$orderStatus", ['COMPLETED', 'DELIVERED']] }, 1, 0] }
+                        },
+                        revenue: {
+                            $sum: {
+                                $cond: [
+                                    { $in: ["$orderStatus", ['COMPLETED', 'DELIVERED']] },
+                                    { $ifNull: ["$subtotalAmount", { $ifNull: ["$totalAmount", 0] }] },
+                                    0
+                                ]
+                            }
+                        },
+                        totalAmountSellToday: {
+                            $sum: {
+                                $cond: [
+                                    { $and: [{ $gte: ["$createdAt", startOfDay] }, { $ne: ["$orderStatus", "CANCELLED"] }] },
+                                    { $ifNull: ["$subtotalAmount", { $add: [{ $ifNull: ["$totalAmount", 0] }, { $ifNull: ["$coinDiscount", 0] }] }] },
+                                    0
+                                ]
+                            }
+                        },
+                        totalAmountSellThisMonth: {
+                            $sum: {
+                                $cond: [
+                                    { $and: [{ $gte: ["$createdAt", startOfMonth] }, { $ne: ["$orderStatus", "CANCELLED"] }] },
+                                    { $ifNull: ["$subtotalAmount", { $add: [{ $ifNull: ["$totalAmount", 0] }, { $ifNull: ["$coinDiscount", 0] }] }] },
+                                    0
+                                ]
+                            }
+                        }
+                    }
+                }
+            ]),
+            Item.countDocuments({ shop: shop._id })
+        ]);
 
-        orders.forEach(order => {
-            if (new Date(order.createdAt) >= startOfDay && order.orderStatus !== 'CANCELLED') todaysOrders++;
-            
-            if (['CREATED', 'ACCEPTED', 'PACKED', 'BROADCAST', 'ASSIGNED'].includes(order.orderStatus)) pendingOrders++;
-            if (order.orderStatus === 'READY_FOR_DELIVERY') readyForPickup++;
-            if (order.orderStatus === 'CANCELLED') cancelled++;
-            if (order.orderStatus === 'COMPLETED' || order.orderStatus === 'DELIVERED') {
-                delivered++;
-                totalRevenue += order.subtotalAmount || order.totalAmount || 0;
-            }
-        });
+        const stats = aggResults[0] || {
+            todaysOrders: 0,
+            pendingOrders: 0,
+            readyForPickup: 0,
+            cancelled: 0,
+            delivered: 0,
+            revenue: 0,
+            totalAmountSellToday: 0,
+            totalAmountSellThisMonth: 0
+        };
 
         res.json({
             success: true,
             dashboard: {
-                todaysOrders,
-                pendingOrders,
-                readyForPickup,
-                cancelled,
-                delivered,
-                revenue: totalRevenue,
-                averagePreparationTime: 15 // Placeholder
+                todaysOrders: stats.todaysOrders,
+                pendingOrders: stats.pendingOrders,
+                readyForPickup: stats.readyForPickup,
+                cancelled: stats.cancelled,
+                delivered: stats.delivered,
+                revenue: stats.revenue,
+                totalAmountSellToday: stats.totalAmountSellToday,
+                totalAmountSellThisMonth: stats.totalAmountSellThisMonth,
+                totalProductsCount,
+                averagePreparationTime: 15
             }
         });
     } catch (e) {
@@ -536,8 +707,14 @@ router.get("/shop/products", verifyToken, async (req, res) => {
         const shopId = req.query.shopId;
         if (!shopId) return res.status(400).json({ success: false, message: "Missing shopId" });
 
-        const products = await Item.find({ shop: shopId }).populate("product");
-        res.json({ success: true, products });
+        const [products, shopDoc] = await Promise.all([
+            Item.find({ shop: shopId })
+                .select('-__v')
+                .populate("product", "name productName category categories brand barcode img productImage discount")
+                .lean(),
+            Shop.findById(shopId).select("category").lean()
+        ]);
+        res.json({ success: true, shopCategory: shopDoc?.category || "", products });
     } catch (e) {
         res.status(500).json({ success: false, message: e.message });
     }
@@ -559,19 +736,36 @@ router.get("/shop/customers/lookup", verifyToken, async (req, res) => {
         const alreadyUsedFirstOrder = await FreeDeliveryUsage.findOne({ mobile: cleanPhone });
         const isFirstOrder = !alreadyUsedFirstOrder;
 
-        // Fetch Shop-Specific Coin Balance (strict shop isolation)
+        // Fetch Shop-Specific Coin Balance (strict shop isolation + past purchase verification)
         let coinBalance = 0;
         let coinName = "Shop Coins";
+        let hasPurchasedAtShop = false;
+        let lastOrderAt = null;
+        let lastOrderAmount = null;
         if (shopId) {
-            const targetShop = await Shop.findById(shopId).select('shopName customCoinName');
+            await expireOverdueRewards({ customerPhone: cleanPhone, shopId });
+            const [targetShop, balanceRecord, lastShopOrder] = await Promise.all([
+                Shop.findById(shopId).select('shopName customCoinName').lean(),
+                ShopCoinBalance.findOne(
+                    customer
+                        ? { shop: shopId, $or: [{ customer: customer._id }, { customerPhone: cleanPhone }] }
+                        : { customerPhone: cleanPhone, shop: shopId }
+                ).lean(),
+                Order.findOne({
+                    shopId: shopId,
+                    customerPhone: cleanPhone,
+                    orderStatus: { $nin: ['CANCELLED', 'REJECTED'] }
+                }).sort({ createdAt: -1 }).select('createdAt totalAmount').lean()
+            ]);
             if (targetShop) {
                 coinName = targetShop.customCoinName || `${targetShop.shopName} Coins`;
             }
-            const balanceRecord = await ShopCoinBalance.findOne({
-                customerPhone: cleanPhone,
-                shop: shopId
-            }).lean();
-            if (balanceRecord) {
+            hasPurchasedAtShop = Boolean(lastShopOrder || (balanceRecord && (balanceRecord.totalEarned || 0) > 0));
+            if (lastShopOrder) {
+                lastOrderAt = lastShopOrder.createdAt || null;
+                lastOrderAmount = lastShopOrder.totalAmount || null;
+            }
+            if (balanceRecord && hasPurchasedAtShop) {
                 coinBalance = balanceRecord.activeCoins || 0;
                 if (balanceRecord.coinName) coinName = balanceRecord.coinName;
             }
@@ -582,6 +776,9 @@ router.get("/shop/customers/lookup", verifyToken, async (req, res) => {
                 success: true,
                 registered: false,
                 customer: null,
+                hasPurchasedAtShop,
+                lastOrderAt,
+                lastOrderAmount,
                 coinBalance,
                 coinName,
                 coinDiscountValue: Math.floor(coinBalance / 100)
@@ -591,6 +788,9 @@ router.get("/shop/customers/lookup", verifyToken, async (req, res) => {
         res.json({
             success: true,
             registered: true,
+            hasPurchasedAtShop,
+            lastOrderAt,
+            lastOrderAmount,
             customer: {
                 _id: customer._id,
                 name: customer.name,
@@ -612,11 +812,33 @@ router.get("/shop/customers/lookup", verifyToken, async (req, res) => {
 // POST /api/shop/calculate-delivery (Calculates from Shop's assigned Bazaar Hub)
 router.post("/shop/calculate-delivery", verifyToken, async (req, res) => {
     try {
-        const { shopId, customerCoordinates, customerAddress, subtotal = 0, isFirstOrder = false } = req.body;
+        const { shopId, customerCoordinates, customerAddress, subtotal = 0, isFirstOrder = false, items = [] } = req.body;
         if (!shopId) return res.status(400).json({ success: false, message: "Shop ID is required" });
 
         const shop = await Shop.findById(shopId).populate('bazaar');
         if (!shop) return res.status(404).json({ success: false, message: "Shop not found" });
+
+        const { calculateDeliveryPricing, evaluateDeliveryPolicy } = require("../utils/deliveryPricing");
+        const itemIds = Array.isArray(items) ? items.map(i => i.itemId || i._id).filter(Boolean) : [];
+        const dbItems = itemIds.length > 0
+            ? await Item.find({ _id: { $in: itemIds }, shop: shopId }).select("name itemCategory deliveryCategory deliveryType").lean()
+            : [];
+
+        const policy = evaluateDeliveryPolicy({
+            shop,
+            dbItems,
+            subtotalAmount: Number(subtotal) || 0
+        });
+
+        if (!policy.meetsMinimumOrder) {
+            return res.status(400).json({
+                success: false,
+                code: "MIN_FOOD_ORDER_REQUIRED",
+                minOrderAmount: policy.minOrderAmount,
+                subtotal: Number(subtotal) || 0,
+                message: policy.minOrderErrorMessage
+            });
+        }
 
         // Extract Shop Bazaar Hub coordinates [lng, lat] (GeoJSON)
         let sLoc = null;
@@ -673,21 +895,28 @@ router.post("/shop/calculate-delivery", verifyToken, async (req, res) => {
 
         if (!sLoc || !cLoc) {
             // Default 1.0 km tier fallback if coordinates unavailable
-            const isFree = subtotal >= 150 || isFirstOrder;
+            const fallbackPricing = calculateDeliveryPricing(1.0, null, {
+                isFoodOrder: policy.isFoodOrder,
+                isNightHours: policy.isNightHours
+            });
+            const isFree = policy.allowFreeDelivery && (subtotal >= 150 || isFirstOrder);
             return res.json({
                 success: true,
                 hubName,
                 distanceKm: 1.0,
                 roundedDistance: 1,
-                deliveryCharge: isFree ? 0 : 5,
-                standardCharge: 5,
-                freeDeliveryThreshold: 150,
+                deliveryCharge: isFree ? 0 : fallbackPricing.customerCharge,
+                standardCharge: fallbackPricing.customerCharge,
+                ratePerKm: fallbackPricing.ratePerKm,
+                nightCharge: fallbackPricing.nightCharge,
+                isFoodOrder: policy.isFoodOrder,
+                isNightHours: policy.isNightHours,
+                freeDeliveryThreshold: policy.allowFreeDelivery ? 150 : null,
                 isFreeDelivery: isFree
             });
         }
 
         const distanceUtil = require("../utils/distance");
-        const { calculateDeliveryPricing } = require("../utils/deliveryPricing");
 
         // calculateDistance expects (lat1, lon1, lat2, lon2, useGoogle)
         // cLoc is [lng, lat] -> cLoc[1] is lat, cLoc[0] is lng
@@ -702,10 +931,14 @@ router.post("/shop/calculate-delivery", verifyToken, async (req, res) => {
             distanceKm = 0.5;
         }
 
-        const pricing = calculateDeliveryPricing(distanceKm);
+        const pricing = calculateDeliveryPricing(distanceKm, null, {
+            isFoodOrder: policy.isFoodOrder,
+            isNightHours: policy.isNightHours
+        });
         
-        // Offers (first order free delivery, threshold free delivery) are ONLY available within 5 km AND if shop allows free delivery
-        const shopAllowsFreeDelivery = !shop || shop.allowFreeDelivery !== false;
+        // Offers (first order free delivery, threshold free delivery) are ONLY available within 5 km
+        // AND never allowed for food categories or quick/ice-cream items
+        const shopAllowsFreeDelivery = policy.allowFreeDelivery;
         const isEligibleForOffers = distanceKm <= 5.0 && shopAllowsFreeDelivery;
         const effectiveIsFirstOrder = isEligibleForOffers && isFirstOrder;
         const freeDeliveryThreshold = shopAllowsFreeDelivery ? pricing.freeDeliveryThreshold : null;
@@ -725,6 +958,10 @@ router.post("/shop/calculate-delivery", verifyToken, async (req, res) => {
             roundedDistance: pricing.distance,
             deliveryCharge: finalCharge,
             standardCharge: pricing.customerCharge,
+            ratePerKm: pricing.ratePerKm,
+            nightCharge: pricing.nightCharge,
+            isFoodOrder: policy.isFoodOrder,
+            isNightHours: policy.isNightHours,
             freeDeliveryThreshold,
             isFreeDelivery: isFree,
             isEligibleForOffers
@@ -747,7 +984,8 @@ router.post("/shop/billing", verifyToken, async (req, res) => {
             distanceKm = 0,
             items, 
             totalAmount,
-            redeemCoins = 0
+            redeemCoins = 0,
+            paymentMode = "CASH"
         } = req.body;
 
         if (!shopId || !items || items.length === 0) {
@@ -761,52 +999,128 @@ router.post("/shop/billing", verifyToken, async (req, res) => {
         if (!customerName || !String(customerName).trim()) {
             return res.status(400).json({ success: false, message: "Customer name is mandatory" });
         }
-        if (!customerAddress || !String(customerAddress).trim()) {
-            return res.status(400).json({ success: false, message: "Customer address is mandatory" });
+        const isHomeDeliveryReq = deliveryType === "HOME_DELIVERY";
+        if (isHomeDeliveryReq && (!customerAddress || !String(customerAddress).trim())) {
+            return res.status(400).json({ success: false, message: "Customer address is mandatory for Home Delivery" });
         }
 
         const shop = await Shop.findOne({ _id: shopId, owner: req.user._id }).populate('bazaar');
         if (!shop) return res.status(403).json({ success: false, message: "Forbidden" });
+        if (!hasActiveSubscription(shop)) {
+            return sendSubscriptionRequired(res, "Billing (POS)");
+        }
 
         // Lookup existing customer profile if exists
         const customer = await Customer.findOne({ username: Number(cleanPhone) });
 
-        // Verify and deduct stock
+        // 1. Validate inventory & calculate subtotal BEFORE mutating balances or stock
         let subtotal = 0;
         const processedItems = [];
+        const verifiedItemsToDeduct = [];
+        const verifiedDbItems = [];
 
         for (let itemData of items) {
             const item = await Item.findOne({ _id: itemData.itemId, shop: shopId });
             if (!item) {
                 return res.status(400).json({ success: false, message: `Item ${itemData.name} not found in inventory` });
             }
-            if (item.quantity < itemData.quantity) {
+            const cleanSize = String(itemData.selectedSize || "").trim();
+            const hasTrackedSizes = Array.isArray(item.sizeStock) && item.sizeStock.length > 0;
+            const isSizedShop = isSizeEnabledCategory(shop.category);
+            const hasLegacySizes = isSizedShop && Array.isArray(item.sizes) && item.sizes.length > 0;
+
+            if (hasTrackedSizes) {
+                if (!cleanSize) {
+                    return res.status(400).json({ success: false, message: `Please select size for ${item.name || itemData.name}` });
+                }
+                const sizeEntry = item.sizeStock.find(s => s.size === cleanSize);
+                if (!sizeEntry || sizeEntry.stock < itemData.quantity) {
+                    return res.status(400).json({
+                        success: false,
+                        message: `Insufficient stock for ${item.name || itemData.name} (Size: ${cleanSize})`
+                    });
+                }
+            } else if (hasLegacySizes) {
+                if (!cleanSize) {
+                    return res.status(400).json({ success: false, message: `Please select size for ${item.name || itemData.name}` });
+                }
+                if (item.quantity < itemData.quantity) {
+                    return res.status(400).json({ success: false, message: `Insufficient stock for ${itemData.name}` });
+                }
+            } else if (item.quantity < itemData.quantity) {
                 return res.status(400).json({ success: false, message: `Insufficient stock for ${itemData.name}` });
             }
 
-            // Deduct stock
-            item.quantity -= itemData.quantity;
-            await item.save();
-
             subtotal += itemData.price * itemData.quantity;
+            verifiedDbItems.push(item);
+            verifiedItemsToDeduct.push({
+                itemId: item._id,
+                qty: itemData.quantity,
+                selectedSize: cleanSize,
+                name: item.name || itemData.name
+            });
             processedItems.push({
                 itemId: item._id,
                 name: item.name || itemData.name,
                 price: itemData.price,
-                quantity: itemData.quantity
+                quantity: itemData.quantity,
+                selectedSize: cleanSize
             });
         }
 
-        // 1. Process Coin Redemption (Strict Shop Isolation: 100 coins = ₹1)
+        if (isHomeDeliveryReq) {
+            const { evaluateDeliveryPolicy } = require("../utils/deliveryPricing");
+            const billingPolicy = evaluateDeliveryPolicy({
+                shop,
+                dbItems: verifiedDbItems,
+                subtotalAmount: subtotal
+            });
+            if (!billingPolicy.meetsMinimumOrder) {
+                return res.status(400).json({
+                    success: false,
+                    code: "MIN_FOOD_ORDER_REQUIRED",
+                    minOrderAmount: billingPolicy.minOrderAmount,
+                    message: billingPolicy.minOrderErrorMessage
+                });
+            }
+        }
+
+        // 2. Process Coin Redemption atomically (Strict Shop Isolation: 100 coins = ₹1)
         let coinDiscount = 0;
         let actualCoinsDeducted = 0;
         const requestedCoins = Math.max(0, parseInt(redeemCoins) || 0);
 
         if (requestedCoins > 0) {
-            const balanceRecord = await ShopCoinBalance.findOne({
+            await expireOverdueRewards({
+                customerId: customer ? customer._id : undefined,
                 customerPhone: cleanPhone,
-                shop: shop._id
+                shopId: shop._id
             });
+
+            const balanceQuery = customer
+                ? {
+                      shop: shop._id,
+                      $or: [{ customer: customer._id }, { customerPhone: cleanPhone }]
+                  }
+                : { customerPhone: cleanPhone, shop: shop._id };
+            const [balanceRecord, lastShopOrder] = await Promise.all([
+                ShopCoinBalance.findOne(balanceQuery),
+                Order.findOne({
+                    shopId: shop._id,
+                    customerPhone: cleanPhone,
+                    orderStatus: { $nin: ['CANCELLED', 'REJECTED'] }
+                }).select('_id').lean()
+            ]);
+
+            const hasPurchasedAtShop = Boolean(lastShopOrder || (balanceRecord && (balanceRecord.totalEarned || 0) > 0));
+            if (!hasPurchasedAtShop || !balanceRecord || balanceRecord.activeCoins < requestedCoins) {
+                return res.status(409).json({
+                    success: false,
+                    message: !hasPurchasedAtShop
+                        ? "Coin discount is only available for returning customers who have previously purchased from this shop."
+                        : "Customer's coins have expired or were already redeemed. Please re-enter mobile number to refresh balance."
+                });
+            }
 
             if (balanceRecord && balanceRecord.activeCoins > 0) {
                 const maxAvailableCoins = balanceRecord.activeCoins;
@@ -818,28 +1132,55 @@ router.post("/shop/billing", verifyToken, async (req, res) => {
                 actualCoinsDeducted = coinDiscount * 100;
 
                 if (actualCoinsDeducted > 0) {
-                    balanceRecord.activeCoins -= actualCoinsDeducted;
-                    balanceRecord.totalRedeemed = (balanceRecord.totalRedeemed || 0) + actualCoinsDeducted;
-                    balanceRecord.lastUpdated = new Date();
-                    await balanceRecord.save();
+                    // Atomic balance guard prevents concurrent double-redemption
+                    const updatedBalance = await ShopCoinBalance.findOneAndUpdate(
+                        {
+                            _id: balanceRecord._id,
+                            activeCoins: { $gte: actualCoinsDeducted }
+                        },
+                        {
+                            $inc: {
+                                activeCoins: -actualCoinsDeducted,
+                                totalRedeemed: actualCoinsDeducted
+                            },
+                            $set: { lastUpdated: new Date() }
+                        },
+                        { new: true }
+                    );
 
-                    // FIFO deduction across unexpired CREDIT_SCRATCH batches
+                    if (!updatedBalance) {
+                        return res.status(409).json({
+                            success: false,
+                            message: "Coin balance changed or already redeemed. Please refresh customer lookup and try again."
+                        });
+                    }
+
+                    // FIFO atomic deduction across unexpired CREDIT_SCRATCH batches
                     let remainingToDeduct = actualCoinsDeducted;
-                    const batches = await CoinTransaction.find({
-                        customerPhone: cleanPhone,
+                    const batchQuery = {
+                        $or: [
+                            ...(customer ? [{ customer: customer._id }] : []),
+                            { customerPhone: cleanPhone }
+                        ],
                         shop: shop._id,
                         type: 'CREDIT_SCRATCH',
                         isExpired: false,
                         remainingCoins: { $gt: 0 },
                         expiresAt: { $gt: new Date() }
-                    }).sort({ createdAt: 1 });
+                    };
+                    const batches = await CoinTransaction.find(batchQuery).sort({ expiresAt: 1, createdAt: 1 });
 
                     for (let batch of batches) {
                         if (remainingToDeduct <= 0) break;
                         const take = Math.min(batch.remainingCoins, remainingToDeduct);
-                        batch.remainingCoins -= take;
-                        remainingToDeduct -= take;
-                        await batch.save();
+                        const deductedBatch = await CoinTransaction.findOneAndUpdate(
+                            { _id: batch._id, remainingCoins: { $gte: take }, isExpired: false },
+                            { $inc: { remainingCoins: -take } },
+                            { new: true }
+                        );
+                        if (deductedBatch) {
+                            remainingToDeduct -= take;
+                        }
                     }
 
                     // Update campaign stats
@@ -851,7 +1192,27 @@ router.post("/shop/billing", verifyToken, async (req, res) => {
             }
         }
 
+        // 3. Deduct verified item stock atomically (including per-size stock)
+        const deductedEntries = [];
+        for (const entry of verifiedItemsToDeduct) {
+            const decRes = await decrementItemInventory({
+                itemId: entry.itemId,
+                qty: entry.qty,
+                selectedSize: entry.selectedSize,
+                name: entry.name
+            });
+            if (!decRes.ok) {
+                await revertInventoryUpdates(deductedEntries);
+                return res.status(409).json({
+                    success: false,
+                    message: decRes.message || `Insufficient stock for ${entry.name}`
+                });
+            }
+            deductedEntries.push(entry);
+        }
+
         const isHomeDelivery = deliveryType === "HOME_DELIVERY";
+        const cleanPaymentMode = String(paymentMode || "CASH").trim().toUpperCase() === "ONLINE" ? "ONLINE" : "CASH";
         const finalDeliveryCharge = isHomeDelivery ? Number(deliveryCharge || 0) : 0;
         const finalTotal = Math.max(0, (subtotal - coinDiscount) + finalDeliveryCharge);
 
@@ -864,14 +1225,14 @@ router.post("/shop/billing", verifyToken, async (req, res) => {
             bazaar: shop.bazaar ? shop.bazaar._id : undefined,
             customerName: String(customerName).trim(),
             customerPhone: cleanPhone,
-            deliveryAddress: String(customerAddress).trim(),
+            deliveryAddress: String(customerAddress || "").trim() || (isHomeDelivery ? "" : "In-Store Pickup"),
             items: processedItems,
             subtotalAmount: subtotal,
             totalAmount: finalTotal,
             deliveryType: isHomeDelivery ? "HOME_DELIVERY" : "SHOP_PICKUP",
             deliveryCharge: finalDeliveryCharge,
-            paymentType: "COD",
-            paymentStatus: isHomeDelivery ? "PENDING" : "COLLECTED",
+            paymentType: cleanPaymentMode,
+            paymentStatus: cleanPaymentMode === "ONLINE" ? "VERIFIED" : (isHomeDelivery ? "PENDING" : "COLLECTED"),
             orderStatus: isHomeDelivery ? "PLACED" : "COMPLETED",
             selfDelivery: false,
             settlementStatus: "PENDING",
@@ -900,12 +1261,32 @@ router.post("/shop/billing", verifyToken, async (req, res) => {
 
         if (marketingAccess.canAccess) {
             const campaign = await ScratchCardCampaign.findOne({ shop: shop._id, isActive: true });
-            if (campaign && subtotal >= campaign.minBillAmount) {
+            if (campaign) {
                 // Secure server-side reward calculation
-                function calculateScratchReward(camp) {
+                function calculateScratchReward(camp, billSubtotal) {
+                    if (camp.rewardType === 'RUPEE_SLABS') {
+                        const slabs = (Array.isArray(camp.rupeeRewardSlabs) && camp.rupeeRewardSlabs.length > 0)
+                            ? camp.rupeeRewardSlabs
+                            : [{ minPurchaseAmount: camp.minBillAmount || 100, minRewardRupees: 1, maxRewardRupees: 10, validityDays: camp.cardValidityDays || 7 }];
+                        const eligibleSlabs = slabs
+                            .filter(s => billSubtotal >= Number(s.minPurchaseAmount || 0))
+                            .sort((a, b) => Number(b.minPurchaseAmount || 0) - Number(a.minPurchaseAmount || 0));
+                        if (eligibleSlabs.length === 0) return null;
+                        const matched = eligibleSlabs[0];
+                        const minR = Math.max(1, Math.min(Math.round(Number(matched.minRewardRupees || 1)), Math.round(Number(matched.maxRewardRupees || 1))));
+                        const maxR = Math.max(minR, Math.round(Number(matched.maxRewardRupees || minR)));
+                        const rupeesWon = Math.floor(Math.random() * (maxR - minR + 1)) + minR;
+                        return {
+                            coins: rupeesWon * 100, // 100 coins = ₹1 discount on next purchase
+                            rupeesWon,
+                            isBetterLuck: false,
+                            validityDays: Math.max(1, Math.round(Number(matched.validityDays || camp.cardValidityDays || 7)))
+                        };
+                    }
+                    if (billSubtotal < (camp.minBillAmount || 0)) return null;
                     if (camp.rewardType === 'FIXED') {
                         const coins = Math.max(0, camp.fixedCoins || 0);
-                        return { coins, isBetterLuck: coins <= 0 };
+                        return { coins, rupeesWon: coins / 100, isBetterLuck: coins <= 0, validityDays: camp.cardValidityDays || 7 };
                     }
                     const tiers = camp.rewardTiers && camp.rewardTiers.length > 0 ? camp.rewardTiers : [
                         { minCoins: 100, maxCoins: 500, probability: 60, isBetterLuck: false },
@@ -920,50 +1301,55 @@ router.post("/shop/billing", verifyToken, async (req, res) => {
                         sum += Number(t.probability) || 0;
                         if (rand <= sum) {
                             if (t.isBetterLuck || t.maxCoins === 0) {
-                                return { coins: 0, isBetterLuck: true };
+                                return { coins: 0, rupeesWon: 0, isBetterLuck: true, validityDays: camp.cardValidityDays || 7 };
                             }
                             const min = Math.min(t.minCoins, t.maxCoins);
                             const max = Math.max(t.minCoins, t.maxCoins);
                             const coins = Math.floor(Math.random() * (max - min + 1)) + min;
-                            return { coins, isBetterLuck: false };
+                            return { coins, rupeesWon: coins / 100, isBetterLuck: false, validityDays: camp.cardValidityDays || 7 };
                         }
                     }
-                    return { coins: 100, isBetterLuck: false };
+                    return { coins: 100, rupeesWon: 1, isBetterLuck: false, validityDays: camp.cardValidityDays || 7 };
                 }
 
-                const reward = calculateScratchReward(campaign);
-                const cardValidityDays = campaign.cardValidityDays || 7;
-                const cardExpiresAt = new Date(Date.now() + cardValidityDays * 24 * 60 * 60 * 1000);
-                const cardId = `SC-${Date.now().toString().slice(-6)}-${Math.floor(Math.random() * 10000)}`;
-                const coinName = campaign.coinName || (shop.customCoinName || `${shop.shopName} Coins`);
+                const reward = calculateScratchReward(campaign, subtotal);
+                if (reward) {
+                    const cardValidityDays = reward.validityDays || campaign.cardValidityDays || 7;
+                    const coinExpiryDays = campaign.rewardType === 'RUPEE_SLABS'
+                        ? cardValidityDays
+                        : (campaign.coinExpiryDays || cardValidityDays || 30);
+                    const cardExpiresAt = new Date(Date.now() + cardValidityDays * 24 * 60 * 60 * 1000);
+                    const cardId = `SC-${Date.now().toString().slice(-6)}-${Math.floor(Math.random() * 10000)}`;
+                    const coinName = campaign.coinName || (shop.customCoinName || `${shop.shopName} Coins`);
 
-                const scratchCard = await ScratchCard.create({
-                    cardId,
-                    shop: shop._id,
-                    customer: customer ? customer._id : null,
-                    customerPhone: cleanPhone,
-                    order: newOrder._id,
-                    billNumber: newOrder.orderId,
-                    billAmount: subtotal,
-                    coinName,
-                    rewardCoins: reward.coins,
-                    isBetterLuckNextTime: reward.isBetterLuck,
-                    status: 'UNSCRATCHED',
-                    cardExpiresAt,
-                    coinExpiryDays: campaign.coinExpiryDays || 30
-                });
+                    const scratchCard = await ScratchCard.create({
+                        cardId,
+                        shop: shop._id,
+                        customer: customer ? customer._id : null,
+                        customerPhone: cleanPhone,
+                        order: newOrder._id,
+                        billNumber: newOrder.orderId,
+                        billAmount: subtotal,
+                        coinName,
+                        rewardCoins: reward.coins,
+                        isBetterLuckNextTime: reward.isBetterLuck,
+                        status: 'UNSCRATCHED',
+                        cardExpiresAt,
+                        coinExpiryDays
+                    });
 
-                await ScratchCardCampaign.updateOne(
-                    { shop: shop._id },
-                    { $inc: { totalCardsIssued: 1 } }
-                );
+                    await ScratchCardCampaign.updateOne(
+                        { shop: shop._id },
+                        { $inc: { totalCardsIssued: 1 } }
+                    );
 
-                generatedScratchCard = {
-                    cardId: scratchCard.cardId,
-                    coinName: scratchCard.coinName,
-                    expiresAt: scratchCard.cardExpiresAt,
-                    validityDays: cardValidityDays
-                };
+                    generatedScratchCard = {
+                        cardId: scratchCard.cardId,
+                        coinName: scratchCard.coinName,
+                        expiresAt: scratchCard.cardExpiresAt,
+                        validityDays: cardValidityDays
+                    };
+                }
             }
         }
 
@@ -976,7 +1362,8 @@ router.post("/shop/billing", verifyToken, async (req, res) => {
             scratchCard: generatedScratchCard,
             shopName: shop.shopName,
             shopLocation: shop.location || (shop.bazaar ? shop.bazaar.name : "Local Bazaar"),
-            shopPhone: shop.phone || shop.contactNumber || shop.ownerPhone || (req.user?.username ? String(req.user.username) : '')
+            shopPhone: shop.phone || shop.contactNumber || shop.ownerPhone || (req.user?.username ? String(req.user.username) : ''),
+            shopGstNumber: (shop.gstNumber && String(shop.gstNumber).trim()) ? String(shop.gstNumber).trim().toUpperCase() : ''
         });
     } catch (e) {
         console.error("Billing error:", e);
@@ -987,7 +1374,7 @@ router.post("/shop/billing", verifyToken, async (req, res) => {
 // POST /api/shop/products
 router.post("/shop/products", verifyToken, async (req, res) => {
     try {
-        const { shopId, productId, price, originalPrice, stock, discountPercent, offerName, quantity, inStock, status, deliveryType, maxDeliveryDistance, availableForDelivery, canDeliverByBike, name, category, description, image, images, barcode } = req.body;
+        const { shopId, productId, price, originalPrice, stock, discountPercent, offerName, quantity, inStock, status, deliveryType, maxDeliveryDistance, availableForDelivery, canDeliverByBike, name, category, description, image, images, barcode, sizeStock, sizes } = req.body;
         if (!shopId) return res.status(400).json({ success: false, message: "Missing shopId" });
         if (!productId && !name) return res.status(400).json({ success: false, message: "Missing productId or name" });
 
@@ -1021,11 +1408,20 @@ router.post("/shop/products", verifyToken, async (req, res) => {
             });
         }
 
+        const sizeMeta = normalizeSizeInventory({
+            shopCategory: shop.category,
+            sizeStock,
+            sizes,
+            fallbackStock: stock !== undefined ? stock : 1
+        });
+
         // Item model fields: shop, product, price, quantity (number), discount, isActive, barcode
         const newItem = new Item({
             shop: shopId,
             price: price || 0,
-            quantity: stock || 1,
+            quantity: sizeMeta.hasSizeStock ? sizeMeta.totalQuantity : (stock !== undefined ? stock : 1),
+            sizes: sizeMeta.sizes,
+            sizeStock: sizeMeta.sizeStock,
             discount: discountPercent || 0,
             isActive: inStock !== false,
             deliveryType: deliveryType || 'standard',
@@ -1303,7 +1699,7 @@ router.get("/shop/products/search", verifyToken, async (req, res) => {
 // PUT /api/shop/products/:id
 router.put("/shop/products/:id", verifyToken, async (req, res) => {
     try {
-        const { shopId, price, stock, discountPercent, name, category, description, image, images, deliveryType, maxDeliveryDistance, availableForDelivery, canDeliverByBike, barcode } = req.body;
+        const { shopId, price, stock, discountPercent, name, category, description, image, images, deliveryType, maxDeliveryDistance, availableForDelivery, canDeliverByBike, barcode, sizeStock, sizes } = req.body;
         if (!shopId) return res.status(400).json({ success: false, message: "Missing shopId" });
 
         const shop = await Shop.findOne({ _id: shopId, owner: req.user._id });
@@ -1370,7 +1766,24 @@ router.put("/shop/products/:id", verifyToken, async (req, res) => {
             }
         }
         if (price !== undefined) item.price = price;
-        if (stock !== undefined) item.quantity = stock;
+        if (isSizeEnabledCategory(shop.category) && (sizeStock !== undefined || sizes !== undefined)) {
+            const sizeMeta = normalizeSizeInventory({
+                shopCategory: shop.category,
+                sizeStock,
+                sizes,
+                fallbackStock: stock !== undefined ? stock : item.quantity
+            });
+            if (sizeStock !== undefined) {
+                item.sizeStock = sizeMeta.sizeStock;
+                item.sizes = sizeMeta.sizes;
+                item.quantity = sizeMeta.hasSizeStock ? sizeMeta.totalQuantity : (stock !== undefined ? stock : 0);
+            } else {
+                item.sizes = sizeMeta.sizes;
+                if (stock !== undefined) item.quantity = stock;
+            }
+        } else if (stock !== undefined) {
+            item.quantity = stock;
+        }
         if (discountPercent !== undefined) item.discount = discountPercent;
         if (deliveryType !== undefined) item.deliveryType = deliveryType;
         if (maxDeliveryDistance !== undefined) item.maxDeliveryDistance = parseInt(maxDeliveryDistance);
@@ -1506,12 +1919,26 @@ router.get("/shop/marketing/overview", verifyToken, async (req, res) => {
                 shop: shop._id,
                 coinName: shop.customCoinName || `${shop.shopName} Coins`,
                 minBillAmount: 100,
-                rewardType: 'RANDOM',
+                rewardType: 'RUPEE_SLABS',
+                rupeeRewardSlabs: [
+                    { label: "Standard Reward", minPurchaseAmount: 100, minRewardRupees: 1, maxRewardRupees: 10, validityDays: 7 }
+                ],
                 fixedCoins: 500,
                 cardValidityDays: 7,
-                coinExpiryDays: 30,
+                coinExpiryDays: 7,
                 isActive: true
             });
+        } else if (!Array.isArray(campaign.rupeeRewardSlabs) || campaign.rupeeRewardSlabs.length === 0) {
+            campaign.rupeeRewardSlabs = [
+                {
+                    label: "Standard Reward",
+                    minPurchaseAmount: campaign.minBillAmount || 100,
+                    minRewardRupees: 1,
+                    maxRewardRupees: 10,
+                    validityDays: campaign.cardValidityDays || 7
+                }
+            ];
+            await campaign.save();
         }
 
         // Aggregate real-time stats
@@ -1638,7 +2065,8 @@ router.post("/shop/marketing/campaign", verifyToken, async (req, res) => {
             minBillAmount, 
             rewardType, 
             fixedCoins, 
-            rewardTiers, 
+            rewardTiers,
+            rupeeRewardSlabs,
             cardValidityDays, 
             coinExpiryDays, 
             isActive 
@@ -1672,7 +2100,32 @@ router.post("/shop/marketing/campaign", verifyToken, async (req, res) => {
             await shop.save();
         }
         if (minBillAmount !== undefined) campaign.minBillAmount = Math.max(1, Number(minBillAmount));
-        if (rewardType !== undefined) campaign.rewardType = rewardType;
+        if (rewardType !== undefined && ['RUPEE_SLABS', 'FIXED', 'RANDOM'].includes(rewardType)) {
+            campaign.rewardType = rewardType;
+        }
+        if (Array.isArray(rupeeRewardSlabs)) {
+            const sanitizedSlabs = rupeeRewardSlabs
+                .map((s, idx) => {
+                    const minPurchaseAmount = Math.max(1, Math.round(Number(s.minPurchaseAmount || 100)));
+                    const minR = Math.max(1, Math.round(Number(s.minRewardRupees || 1)));
+                    const maxR = Math.max(minR, Math.round(Number(s.maxRewardRupees || minR)));
+                    const validityDays = Math.max(1, Math.round(Number(s.validityDays || cardValidityDays || 7)));
+                    return {
+                        label: String(s.label || `Rule ${idx + 1}`).trim() || `Rule ${idx + 1}`,
+                        minPurchaseAmount,
+                        minRewardRupees: minR,
+                        maxRewardRupees: maxR,
+                        validityDays
+                    };
+                })
+                .sort((a, b) => a.minPurchaseAmount - b.minPurchaseAmount);
+            if (sanitizedSlabs.length > 0) {
+                campaign.rupeeRewardSlabs = sanitizedSlabs;
+                campaign.minBillAmount = sanitizedSlabs[0].minPurchaseAmount;
+                campaign.cardValidityDays = sanitizedSlabs[0].validityDays;
+                campaign.coinExpiryDays = sanitizedSlabs[0].validityDays;
+            }
+        }
         if (fixedCoins !== undefined) campaign.fixedCoins = Math.max(0, Number(fixedCoins));
         if (Array.isArray(rewardTiers)) campaign.rewardTiers = rewardTiers;
         if (cardValidityDays !== undefined) campaign.cardValidityDays = Math.max(1, Number(cardValidityDays));
@@ -1692,35 +2145,591 @@ router.post("/shop/marketing/campaign", verifyToken, async (req, res) => {
     }
 });
 
-// POST /api/shop/subscription/subscribe - Activate/Extend Shop Subscription
-router.post("/shop/subscription/subscribe", verifyToken, async (req, res) => {
+// ==================== SHOP SUBSCRIPTION PLANS & RAZORPAY (0% EXTRA FEE) ====================
+
+const SUBSCRIPTION_PLANS = {
+    FREE_TRIAL: {
+        id: "FREE_TRIAL",
+        name: "1-Month Free Plan",
+        durationLabel: "1 Month Free",
+        durationDays: 30,
+        priceInr: 0,
+        monthlyRateInr: 0,
+        badge: "First Month Free"
+    },
+    PRO_MONTHLY: {
+        id: "PRO_MONTHLY",
+        name: "1-Month Plan",
+        durationLabel: "1 Month",
+        durationDays: 30,
+        priceInr: 299,
+        monthlyRateInr: 299,
+        badge: "Monthly"
+    },
+    PRO_HALF_YEAR: {
+        id: "PRO_HALF_YEAR",
+        name: "6-Month Plan",
+        durationLabel: "6 Months",
+        durationDays: 180,
+        priceInr: 1650, // ₹275/month × 6 months
+        monthlyRateInr: 275,
+        badge: "₹275/mo"
+    },
+    PRO_ANNUAL: {
+        id: "PRO_ANNUAL",
+        name: "1-Year Plan",
+        durationLabel: "1 Year",
+        durationDays: 365,
+        priceInr: 2999,
+        monthlyRateInr: 250,
+        badge: "Best Value"
+    }
+};
+
+function computeExtendedValidity(existingSubscription, durationDays) {
+    const now = new Date();
+    const existingEnd =
+        existingSubscription &&
+        existingSubscription.status === "ACTIVE" &&
+        existingSubscription.validUntil &&
+        new Date(existingSubscription.validUntil) > now
+            ? new Date(existingSubscription.validUntil)
+            : now;
+    return new Date(existingEnd.getTime() + durationDays * 24 * 60 * 60 * 1000);
+}
+
+// GET /api/shop/subscription - Get current subscription status & plan catalog
+router.get("/shop/subscription", verifyToken, async (req, res) => {
     try {
-        const { shopId, plan = 'PRO_ANNUAL', durationMonths = 12 } = req.body;
+        const shopId = req.query.shopId;
         if (!shopId) return res.status(400).json({ success: false, message: "Missing shopId" });
+
+        const [shop, ownerDoc] = await Promise.all([
+            Shop.findOne({ _id: shopId, owner: req.user._id }).select("shopName subscription").lean(),
+            Customer.findById(req.user._id).select("name username").lean()
+        ]);
+        if (!shop) return res.status(403).json({ success: false, message: "Shop not found or forbidden" });
+
+        const sub = shop.subscription || {};
+        const now = new Date();
+        const isActive = Boolean(sub.status === "ACTIVE" && sub.validUntil && new Date(sub.validUntil) > now);
+        const hasUsedFreeTrial = Boolean(sub.hasUsedFreeTrial || sub.subscribedAt);
+
+        res.json({
+            success: true,
+            shopName: shop.shopName,
+            ownerName: ownerDoc?.name || shop.shopName || "Shop Owner",
+            ownerPhone: ownerDoc?.username ? String(ownerDoc.username) : "",
+            isActive,
+            hasUsedFreeTrial,
+            subscription: {
+                status: isActive ? "ACTIVE" : (sub.validUntil ? "EXPIRED" : "INACTIVE"),
+                plan: sub.plan || "FREE",
+                validUntil: sub.validUntil || null,
+                paymentId: sub.paymentId || null,
+                subscribedAt: sub.subscribedAt || null,
+                lastAmountPaid: sub.lastAmountPaid || 0
+            },
+            plans: Object.values(SUBSCRIPTION_PLANS)
+        });
+    } catch (e) {
+        console.error("Get subscription error:", e);
+        res.status(500).json({ success: false, message: e.message });
+    }
+});
+
+// POST /api/shop/subscription/claim-free - One-time 1-month ₹0 free trial claim
+router.post("/shop/subscription/claim-free", verifyToken, async (req, res) => {
+    try {
+        const { shopId } = req.body;
+        if (!shopId) return res.status(400).json({ success: false, message: "Missing shopId" });
+
+        const existingShop = await Shop.findOne({ _id: shopId, owner: req.user._id }).select("subscription").lean();
+        if (!existingShop) return res.status(403).json({ success: false, message: "Shop not found or forbidden" });
+
+        const now = new Date();
+        const plan = SUBSCRIPTION_PLANS.FREE_TRIAL;
+        const validUntil = computeExtendedValidity(existingShop.subscription, plan.durationDays);
+
+        // Atomic one-time free trial guard
+        const updatedShop = await Shop.findOneAndUpdate(
+            {
+                _id: shopId,
+                owner: req.user._id,
+                "subscription.hasUsedFreeTrial": { $ne: true },
+                "subscription.subscribedAt": null
+            },
+            {
+                $set: {
+                    "subscription.status": "ACTIVE",
+                    "subscription.plan": plan.id,
+                    "subscription.validUntil": validUntil,
+                    "subscription.paymentId": `FREE_TRIAL_${Date.now()}`,
+                    "subscription.subscribedAt": now,
+                    "subscription.hasUsedFreeTrial": true,
+                    "subscription.lastAmountPaid": 0
+                }
+            },
+            { new: true }
+        );
+
+        if (!updatedShop) {
+            return res.status(400).json({
+                success: false,
+                message: "Your 1-month free plan has already been claimed for this shop. Please choose a paid plan below."
+            });
+        }
+
+        res.json({
+            success: true,
+            message: `1-Month Free Plan activated until ${validUntil.toDateString()}!`,
+            subscription: updatedShop.subscription
+        });
+    } catch (e) {
+        console.error("Free trial claim error:", e);
+        res.status(500).json({ success: false, message: e.message });
+    }
+});
+
+// POST /api/shop/subscription/create-order - Create exact-rupee Razorpay order (NO 2% fee added)
+router.post("/shop/subscription/create-order", verifyToken, async (req, res) => {
+    try {
+        const { shopId, planId } = req.body;
+        if (!shopId || !planId) {
+            return res.status(400).json({ success: false, message: "Missing shopId or planId" });
+        }
+
+        const plan = SUBSCRIPTION_PLANS[String(planId)];
+        if (!plan || plan.priceInr <= 0) {
+            return res.status(400).json({ success: false, message: "Invalid paid subscription plan selected." });
+        }
+
+        const [shop, ownerDoc] = await Promise.all([
+            Shop.findOne({ _id: shopId, owner: req.user._id }).select("shopName subscription").lean(),
+            Customer.findById(req.user._id).select("name username").lean()
+        ]);
+        if (!shop) return res.status(403).json({ success: false, message: "Shop not found or forbidden" });
+
+        const Razorpay = require("razorpay");
+        const rzp = new Razorpay({
+            key_id: process.env.RAZORPAY_KEY_ID,
+            key_secret: process.env.RAZORPAY_KEY_SECRET
+        });
+
+        // Exact amount in rupees -> paise with ZERO extra 2% gateway surcharge
+        const exactAmountPaise = Math.round(plan.priceInr * 100);
+        const rzpOrder = await rzp.orders.create({
+            amount: exactAmountPaise,
+            currency: "INR",
+            receipt: `SUB_${String(shop._id).slice(-6)}_${Date.now()}`,
+            notes: {
+                type: "SHOP_SUBSCRIPTION",
+                shopId: String(shop._id),
+                planId: plan.id,
+                priceInr: String(plan.priceInr)
+            }
+        });
+
+        res.json({
+            success: true,
+            plan,
+            razorpay: {
+                orderId: rzpOrder.id,
+                amount: rzpOrder.amount,
+                amountInr: plan.priceInr,
+                currency: rzpOrder.currency,
+                keyId: process.env.RAZORPAY_KEY_ID,
+                prefill: {
+                    name: ownerDoc?.name || shop.shopName || "Shop Owner",
+                    contact: ownerDoc?.username ? String(ownerDoc.username) : ""
+                }
+            }
+        });
+    } catch (e) {
+        console.error("Create subscription Razorpay order error:", e);
+        res.status(500).json({ success: false, message: e.message });
+    }
+});
+
+// POST /api/shop/subscription/verify-payment - Verify Razorpay HMAC + Order amount and activate plan
+router.post("/shop/subscription/verify-payment", verifyToken, async (req, res) => {
+    try {
+        const { shopId, planId, razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body;
+        if (!shopId || !planId || !razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
+            return res.status(400).json({ success: false, message: "Missing required Razorpay payment details." });
+        }
+
+        const plan = SUBSCRIPTION_PLANS[String(planId)];
+        if (!plan || plan.priceInr <= 0) {
+            return res.status(400).json({ success: false, message: "Invalid subscription plan." });
+        }
 
         const shop = await Shop.findOne({ _id: shopId, owner: req.user._id });
         if (!shop) return res.status(403).json({ success: false, message: "Shop not found or forbidden" });
 
+        // Idempotency: prevent double-crediting the same payment
+        if (shop.subscription?.paymentId === razorpay_payment_id) {
+            return res.json({
+                success: true,
+                message: "Subscription already activated for this payment.",
+                subscription: shop.subscription
+            });
+        }
+
+        const crypto = require("crypto");
+        const secret = (process.env.RAZORPAY_KEY_SECRET || "").trim();
+        const expectedSignature = crypto
+            .createHmac("sha256", secret)
+            .update(`${razorpay_order_id}|${razorpay_payment_id}`)
+            .digest("hex");
+
+        if (expectedSignature !== razorpay_signature) {
+            return res.status(400).json({ success: false, message: "Invalid payment signature. Verification failed." });
+        }
+
+        // Cross-verify exact order amount & shopId with Razorpay API
+        const Razorpay = require("razorpay");
+        const rzp = new Razorpay({
+            key_id: process.env.RAZORPAY_KEY_ID,
+            key_secret: secret
+        });
+        const rzpOrder = await rzp.orders.fetch(razorpay_order_id);
+        const expectedPaise = Math.round(plan.priceInr * 100);
+
+        if (
+            !rzpOrder ||
+            rzpOrder.amount !== expectedPaise ||
+            (rzpOrder.notes?.shopId && String(rzpOrder.notes.shopId) !== String(shop._id)) ||
+            (rzpOrder.notes?.planId && String(rzpOrder.notes.planId) !== plan.id)
+        ) {
+            return res.status(400).json({ success: false, message: "Payment order mismatch detected." });
+        }
+
         const now = new Date();
-        const validUntil = new Date(now.getTime() + durationMonths * 30 * 24 * 60 * 60 * 1000);
+        const validUntil = computeExtendedValidity(shop.subscription, plan.durationDays);
 
         shop.subscription = {
-            status: 'ACTIVE',
-            plan: plan || 'PRO_ANNUAL',
-            validUntil: validUntil,
-            paymentId: `SUB_${Date.now()}`,
-            subscribedAt: now
+            status: "ACTIVE",
+            plan: plan.id,
+            validUntil,
+            paymentId: razorpay_payment_id,
+            lastOrderId: razorpay_order_id,
+            lastAmountPaid: plan.priceInr,
+            subscribedAt: now,
+            hasUsedFreeTrial: true
         };
 
         await shop.save();
 
         res.json({
             success: true,
-            message: `Shop subscribed to ${plan} until ${validUntil.toDateString()}`,
+            message: `${plan.name} (₹${plan.priceInr}) activated until ${validUntil.toDateString()}!`,
             subscription: shop.subscription
         });
     } catch (e) {
-        console.error("Subscription error:", e);
+        console.error("Verify subscription payment error:", e);
+        res.status(500).json({ success: false, message: e.message });
+    }
+});
+
+// Keep legacy endpoint safely gated so paid plans cannot be activated without Razorpay
+router.post("/shop/subscription/subscribe", verifyToken, async (req, res) => {
+    return res.status(400).json({
+        success: false,
+        message: "Direct activation is disabled. Please claim the 1-month free plan or pay via Razorpay."
+    });
+});
+
+// ==================== SHOP STAFF & ATTENDANCE MANAGEMENT ====================
+
+function getISTDateKey(date = new Date()) {
+    const istMs = date.getTime() + 5.5 * 60 * 60 * 1000;
+    return new Date(istMs).toISOString().slice(0, 10);
+}
+
+function parseISTDateAndTime(dateKey, hhmm) {
+    const m = /^(\d{1,2}):(\d{2})$/.exec(String(hhmm || "").trim());
+    if (!m) return null;
+    const hh = String(Math.min(23, Math.max(0, parseInt(m[1], 10)))).padStart(2, "0");
+    const mm = String(Math.min(59, Math.max(0, parseInt(m[2], 10)))).padStart(2, "0");
+    const parsed = new Date(`${dateKey}T${hh}:${mm}:00+05:30`);
+    return Number.isNaN(parsed.getTime()) ? null : parsed;
+}
+
+// GET /api/shop/staff - List shop staff & daily attendance
+router.get("/shop/staff", verifyToken, async (req, res) => {
+    try {
+        const shopId = req.query.shopId;
+        if (!shopId) return res.status(400).json({ success: false, message: "Missing shopId" });
+
+        const shop = await Shop.findOne({ _id: shopId, owner: req.user._id }).select("shopName openingTime closingTime subscription").lean();
+        if (!shop) return res.status(403).json({ success: false, message: "Shop not found or forbidden" });
+        if (!hasActiveSubscription(shop)) {
+            return sendSubscriptionRequired(res, "Manage Staff");
+        }
+
+        const now = new Date();
+        const dateKey = req.query.date && /^\d{4}-\d{2}-\d{2}$/.test(String(req.query.date))
+            ? String(req.query.date)
+            : getISTDateKey(now);
+
+        const [staffList, attendanceRecords] = await Promise.all([
+            ShopStaff.find({ shop: shop._id }).sort({ createdAt: 1 }).lean(),
+            StaffAttendance.find({ shop: shop._id, dateKey }).lean()
+        ]);
+
+        const attendanceByStaff = {};
+        for (const rec of attendanceRecords) {
+            attendanceByStaff[String(rec.staff)] = rec;
+        }
+
+        res.json({
+            success: true,
+            dateKey,
+            serverNow: now.toISOString(),
+            shopName: shop.shopName,
+            staff: staffList,
+            attendanceByStaff
+        });
+    } catch (e) {
+        console.error("Get shop staff error:", e);
+        res.status(500).json({ success: false, message: e.message });
+    }
+});
+
+// POST /api/shop/staff - Add a new staff member
+router.post("/shop/staff", verifyToken, async (req, res) => {
+    try {
+        const { shopId, name, phone, role, expectedShiftStart, accessPermissions } = req.body;
+        if (!shopId) return res.status(400).json({ success: false, message: "Missing shopId" });
+        if (!name || !String(name).trim()) {
+            return res.status(400).json({ success: false, message: "Staff name is required" });
+        }
+
+        const shop = await Shop.findOne({ _id: shopId, owner: req.user._id });
+        if (!shop) return res.status(403).json({ success: false, message: "Shop not found or forbidden" });
+        if (!hasActiveSubscription(shop)) {
+            return sendSubscriptionRequired(res, "Manage Staff");
+        }
+
+        const cleanShift = /^\d{1,2}:\d{2}$/.test(String(expectedShiftStart || "").trim())
+            ? String(expectedShiftStart).trim()
+            : (shop.openingTime || "09:00");
+
+        const perms = accessPermissions && typeof accessPermissions === "object" ? {
+            billing: Boolean(accessPermissions.billing),
+            orders: Boolean(accessPermissions.orders),
+            products: Boolean(accessPermissions.products),
+            customers: Boolean(accessPermissions.customers),
+            attendance: Boolean(accessPermissions.attendance)
+        } : undefined;
+
+        const staff = await ShopStaff.create({
+            shop: shop._id,
+            name: String(name).trim(),
+            phone: String(phone || "").trim(),
+            role: String(role || "Staff").trim() || "Staff",
+            expectedShiftStart: cleanShift,
+            ...(perms ? { accessPermissions: perms } : {})
+        });
+
+        res.json({ success: true, staff });
+    } catch (e) {
+        console.error("Add shop staff error:", e);
+        res.status(500).json({ success: false, message: e.message });
+    }
+});
+
+// PUT /api/shop/staff/:id - Update staff details / permissions
+router.put("/shop/staff/:id", verifyToken, async (req, res) => {
+    try {
+        const { shopId, name, phone, role, expectedShiftStart, isActive, accessPermissions } = req.body;
+        if (!shopId) return res.status(400).json({ success: false, message: "Missing shopId" });
+
+        const shop = await Shop.findOne({ _id: shopId, owner: req.user._id });
+        if (!shop) return res.status(403).json({ success: false, message: "Shop not found or forbidden" });
+        if (!hasActiveSubscription(shop)) {
+            return sendSubscriptionRequired(res, "Manage Staff");
+        }
+
+        const staff = await ShopStaff.findOne({ _id: req.params.id, shop: shop._id });
+        if (!staff) return res.status(404).json({ success: false, message: "Staff member not found" });
+
+        if (name !== undefined && String(name).trim()) staff.name = String(name).trim();
+        if (phone !== undefined) staff.phone = String(phone || "").trim();
+        if (role !== undefined && String(role).trim()) staff.role = String(role).trim();
+        if (expectedShiftStart !== undefined && /^\d{1,2}:\d{2}$/.test(String(expectedShiftStart).trim())) {
+            staff.expectedShiftStart = String(expectedShiftStart).trim();
+        }
+        if (isActive !== undefined) staff.isActive = Boolean(isActive);
+        if (accessPermissions && typeof accessPermissions === "object") {
+            staff.accessPermissions = {
+                billing: Boolean(accessPermissions.billing),
+                orders: Boolean(accessPermissions.orders),
+                products: Boolean(accessPermissions.products),
+                customers: Boolean(accessPermissions.customers),
+                attendance: Boolean(accessPermissions.attendance)
+            };
+        }
+
+        await staff.save();
+        res.json({ success: true, staff });
+    } catch (e) {
+        console.error("Update shop staff error:", e);
+        res.status(500).json({ success: false, message: e.message });
+    }
+});
+
+// DELETE /api/shop/staff/:id - Delete a staff member
+router.delete("/shop/staff/:id", verifyToken, async (req, res) => {
+    try {
+        const shopId = req.query.shopId || req.body?.shopId;
+        if (!shopId) return res.status(400).json({ success: false, message: "Missing shopId" });
+
+        const shop = await Shop.findOne({ _id: shopId, owner: req.user._id });
+        if (!shop) return res.status(403).json({ success: false, message: "Shop not found or forbidden" });
+        if (!hasActiveSubscription(shop)) {
+            return sendSubscriptionRequired(res, "Manage Staff");
+        }
+
+        const deleted = await ShopStaff.findOneAndDelete({ _id: req.params.id, shop: shop._id });
+        if (!deleted) return res.status(404).json({ success: false, message: "Staff member not found" });
+
+        await StaffAttendance.deleteMany({ shop: shop._id, staff: deleted._id });
+        res.json({ success: true, message: "Staff member deleted" });
+    } catch (e) {
+        console.error("Delete shop staff error:", e);
+        res.status(500).json({ success: false, message: e.message });
+    }
+});
+
+// POST /api/shop/staff/attendance - Mark or update attendance with automatic current-time deduction
+router.post("/shop/staff/attendance", verifyToken, async (req, res) => {
+    try {
+        const { shopId, staffId, date, status = "PRESENT", arrivalTime, useCurrentTime, notes } = req.body;
+        if (!shopId || !staffId) {
+            return res.status(400).json({ success: false, message: "Missing shopId or staffId" });
+        }
+
+        const shop = await Shop.findOne({ _id: shopId, owner: req.user._id });
+        if (!shop) return res.status(403).json({ success: false, message: "Shop not found or forbidden" });
+        if (!hasActiveSubscription(shop)) {
+            return sendSubscriptionRequired(res, "Staff Attendance");
+        }
+
+        const staff = await ShopStaff.findOne({ _id: staffId, shop: shop._id });
+        if (!staff) return res.status(404).json({ success: false, message: "Staff member not found" });
+
+        const now = new Date();
+        const dateKey = date && /^\d{4}-\d{2}-\d{2}$/.test(String(date))
+            ? String(date)
+            : getISTDateKey(now);
+
+        const cleanStatus = ["PRESENT", "LATE", "HALF_DAY", "ABSENT"].includes(status) ? status : "PRESENT";
+        const expectedStart = staff.expectedShiftStart || "09:00";
+
+        let updatePayload;
+        if (cleanStatus === "ABSENT") {
+            updatePayload = {
+                status: "ABSENT",
+                checkInAt: null,
+                checkOutAt: null,
+                expectedStartTime: expectedStart,
+                lateMinutes: 0,
+                deductedFromNowMinutes: 0,
+                workedMinutes: 0,
+                markedAt: now,
+                notes: String(notes || "").trim()
+            };
+        } else {
+            let checkInAt = now;
+            if (!useCurrentTime && arrivalTime) {
+                const parsedHHMM = parseISTDateAndTime(dateKey, arrivalTime);
+                if (parsedHHMM) {
+                    checkInAt = parsedHHMM;
+                } else {
+                    const parsedIso = new Date(arrivalTime);
+                    if (!Number.isNaN(parsedIso.getTime())) checkInAt = parsedIso;
+                }
+            }
+
+            // Deduct arrival time from current time right now: (now - checkInAt)
+            const deductedFromNowMinutes = Math.max(0, Math.round((now.getTime() - checkInAt.getTime()) / 60000));
+
+            // Also compute late minutes relative to expected shift start
+            const shiftStartDate = parseISTDateAndTime(dateKey, expectedStart);
+            const lateMinutes = shiftStartDate
+                ? Math.max(0, Math.round((checkInAt.getTime() - shiftStartDate.getTime()) / 60000))
+                : 0;
+
+            const finalStatus = cleanStatus === "PRESENT" && lateMinutes > 0 ? "LATE" : cleanStatus;
+
+            updatePayload = {
+                status: finalStatus,
+                checkInAt,
+                checkOutAt: null,
+                expectedStartTime: expectedStart,
+                lateMinutes,
+                deductedFromNowMinutes,
+                workedMinutes: 0,
+                markedAt: now,
+                notes: String(notes || "").trim()
+            };
+        }
+
+        const attendance = await StaffAttendance.findOneAndUpdate(
+            { shop: shop._id, staff: staff._id, dateKey },
+            { $set: updatePayload },
+            { upsert: true, new: true }
+        );
+
+        res.json({
+            success: true,
+            serverNow: now.toISOString(),
+            attendance
+        });
+    } catch (e) {
+        console.error("Mark staff attendance error:", e);
+        res.status(500).json({ success: false, message: e.message });
+    }
+});
+
+// POST /api/shop/staff/attendance/checkout - Mark check-out and deduct check-in from now
+router.post("/shop/staff/attendance/checkout", verifyToken, async (req, res) => {
+    try {
+        const { shopId, staffId, date } = req.body;
+        if (!shopId || !staffId) {
+            return res.status(400).json({ success: false, message: "Missing shopId or staffId" });
+        }
+
+        const shop = await Shop.findOne({ _id: shopId, owner: req.user._id });
+        if (!shop) return res.status(403).json({ success: false, message: "Shop not found or forbidden" });
+        if (!hasActiveSubscription(shop)) {
+            return sendSubscriptionRequired(res, "Staff Attendance");
+        }
+
+        const now = new Date();
+        const dateKey = date && /^\d{4}-\d{2}-\d{2}$/.test(String(date))
+            ? String(date)
+            : getISTDateKey(now);
+
+        const record = await StaffAttendance.findOne({ shop: shop._id, staff: staffId, dateKey });
+        if (!record || !record.checkInAt) {
+            return res.status(400).json({ success: false, message: "Staff member has not checked in for this date yet." });
+        }
+
+        const workedMinutes = Math.max(0, Math.round((now.getTime() - new Date(record.checkInAt).getTime()) / 60000));
+        record.checkOutAt = now;
+        record.workedMinutes = workedMinutes;
+        await record.save();
+
+        res.json({
+            success: true,
+            serverNow: now.toISOString(),
+            attendance: record
+        });
+    } catch (e) {
+        console.error("Staff checkout error:", e);
         res.status(500).json({ success: false, message: e.message });
     }
 });

@@ -10,7 +10,8 @@ const orderSchema = new Schema({
         itemId: { type: Schema.Types.ObjectId, ref: 'Item' },
         name: String,
         price: Number,
-        quantity: Number
+        quantity: Number,
+        selectedSize: { type: String, default: '' }
     }],
     subtotalAmount: { type: Number, required: true },
     deliveryCharge: { type: Number, default: 0 },
@@ -31,7 +32,7 @@ const orderSchema = new Schema({
     deliveryAddress: { type: String, default: '' },
     firstOrderDiscount: { type: Number, default: 0 },
 
-    paymentType: { type: String, enum: ['PREPAID', 'COD', 'WHATSAPP'], default: 'WHATSAPP' },
+    paymentType: { type: String, enum: ['PREPAID', 'COD', 'WHATSAPP', 'CASH', 'ONLINE'], default: 'WHATSAPP' },
     paymentStatus: { type: String, enum: ['PENDING', 'VERIFIED', 'COLLECTED'], default: 'PENDING' },
 
     deliveryPartnerId: { type: Schema.Types.ObjectId, ref: 'DeliveryPartner' },
@@ -74,6 +75,11 @@ const orderSchema = new Schema({
     coinDiscount: { type: Number, default: 0 },
     shopCommission: { type: Number, default: 0 }
 }, { timestamps: true });
+
+orderSchema.index({ shopId: 1, createdAt: -1 });
+orderSchema.index({ shopId: 1, orderStatus: 1, createdAt: -1 });
+orderSchema.index({ customerId: 1, createdAt: -1 });
+orderSchema.index({ deliveryPartnerId: 1, orderStatus: 1 });
 
 const Order = mongoose.model('Order', orderSchema);
 

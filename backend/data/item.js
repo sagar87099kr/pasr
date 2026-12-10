@@ -40,6 +40,14 @@ const itemSchema = new Schema({
         type: [String],
         default: []
     },
+    sizeStock: {
+        type: [{
+            size: { type: String, required: true, trim: true },
+            stock: { type: Number, required: true, min: 0, default: 0 }
+        }],
+        default: [],
+        _id: false
+    },
 
     // Shop specific overrides
     price: {

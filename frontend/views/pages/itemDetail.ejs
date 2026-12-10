@@ -3,19 +3,25 @@
 
     <% 
       let shopIsCurrentlyOpen = false; 
-      if (shop.isActive && !shop.isHoliday) { 
-          if (shop.openingTime && shop.closingTime) { 
+      if (shop && shop.isActive !== false && !shop.isHoliday) { 
+          if (shop.openingTime && shop.closingTime && shop.openingTime.includes(':') && shop.closingTime.includes(':')) { 
               const now = new Date();
               const istOffsetMs = 5.5 * 60 * 60 * 1000;
               const nowIST = new Date(now.getTime() + istOffsetMs);
-              const oh = parseInt(shop.openingTime.split(':')[0]);
-              const om = parseInt(shop.openingTime.split(':')[1]);
-              const ch = parseInt(shop.closingTime.split(':')[0]);
-              const cm = parseInt(shop.closingTime.split(':')[1]);
+              const oh = parseInt(shop.openingTime.split(':')[0], 10);
+              const om = parseInt(shop.openingTime.split(':')[1], 10);
+              const ch = parseInt(shop.closingTime.split(':')[0], 10);
+              const cm = parseInt(shop.closingTime.split(':')[1], 10);
               const nowMin = nowIST.getUTCHours() * 60 + nowIST.getUTCMinutes();
               const openMin = oh * 60 + om;
               const closeMin = ch * 60 + cm;
-              shopIsCurrentlyOpen = nowMin >= openMin && nowMin < closeMin;
+              if (Number.isNaN(openMin) || Number.isNaN(closeMin) || openMin === closeMin) {
+                  shopIsCurrentlyOpen = true;
+              } else if (closeMin < openMin) {
+                  shopIsCurrentlyOpen = nowMin >= openMin || nowMin < closeMin;
+              } else {
+                  shopIsCurrentlyOpen = nowMin >= openMin && nowMin < closeMin;
+              }
           } else {
               shopIsCurrentlyOpen = true; 
           }
@@ -149,14 +155,44 @@
                     <%= itemDesc %>
                 </div>
 
-                <% if (item.sizes && item.sizes.length > 0) { %>
-                    <h3 style="font-size: 16px; font-weight: 700; color: #1e293b; margin-bottom: 12px;">Available Sizes</h3>
-                    <div style="display: flex; gap: 8px; flex-wrap: wrap;">
-                        <% item.sizes.forEach(size => { %>
-                            <span style="padding: 6px 12px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; font-size: 14px; color: #475569; font-weight: 600;">
-                                <%= size %>
+                <%
+                    const hasSizeStock = Array.isArray(item.sizeStock) && item.sizeStock.length > 0;
+                    const shopCatLower = String(shop && shop.category || '').trim().toLowerCase();
+                    const isSizeShop = shopCatLower === 'footwear' || shopCatLower === 'fashion';
+                    const normalizedSizes = hasSizeStock
+                        ? item.sizeStock.map(s => ({ size: s.size, stock: Number(s.stock) || 0 }))
+                        : (isSizeShop && Array.isArray(item.sizes) && item.sizes.length > 0
+                            ? item.sizes.map(sz => ({ size: sz, stock: Number(item.quantity) || 0 }))
+                            : []);
+                    const firstAvailableSizeObj = normalizedSizes.find(s => s.stock > 0);
+                %>
+                <% if (normalizedSizes.length > 0) { %>
+                    <div class="mb-3" id="sizeSelectionBox">
+                        <div class="d-flex justify-content-between align-items-center mb-2">
+                            <h3 style="font-size: 15px; font-weight: 800; color: #1e293b; margin: 0;">Select Size</h3>
+                            <span id="selectedSizeStockHint" style="font-size: 12px; font-weight: 700; color: #059669;">
+                                <%= firstAvailableSizeObj ? `${firstAvailableSizeObj.stock} available in ${firstAvailableSizeObj.size}` : 'Select an in-stock size' %>
                             </span>
-                        <% }) %>
+                        </div>
+                        <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+                            <% normalizedSizes.forEach(s => {
+                                const isOut = s.stock <= 0;
+                                const isSel = firstAvailableSizeObj && firstAvailableSizeObj.size === s.size;
+                            %>
+                                <button
+                                    type="button"
+                                    class="size-pill-btn"
+                                    data-size="<%= s.size %>"
+                                    data-stock="<%= s.stock %>"
+                                    aria-pressed="<%= isSel ? 'true' : 'false' %>"
+                                    <%= isOut ? 'disabled' : '' %>
+                                    style="padding: 8px 14px; border-radius: 10px; font-size: 14px; font-weight: 700; cursor: <%= isOut ? 'not-allowed' : 'pointer' %>; border: <%= isSel ? '2px solid #0f172a' : '1px solid #cbd5e1' %>; background: <%= isOut ? '#f1f5f9' : (isSel ? '#0f172a' : '#ffffff') %>; color: <%= isOut ? '#94a3b8' : (isSel ? '#ffffff' : '#1e293b') %>; <%= isOut ? 'text-decoration: line-through; opacity: 0.65;' : '' %>"
+                                >
+                                    <%= s.size %>
+                                </button>
+                            <% }) %>
+                        </div>
+                        <input type="hidden" id="selectedSizeInput" value="<%= firstAvailableSizeObj ? firstAvailableSizeObj.size : '' %>">
                     </div>
                 <% } %>
                 <% if (item.quantity > 0) { %>
@@ -174,15 +210,15 @@
                                 <input type="hidden" id="prodQty" value="1" min="1" max="<%= item.quantity %>">
                             </div>
                         </div>
-                        <div class="checkout-actions d-flex flex-column gap-3">
+                        <div class="checkout-actions d-flex flex-column gap-3" style="position: relative; z-index: 2;">
                             <div class="d-flex flex-column flex-sm-row gap-3">
-                                <button class="btn btn-primary fw-bold flex-grow-1" id="addToCartBtn" 
-                                    style="background: #1e293b; padding: 12px 16px; border-radius: 12px;"
+                                <button type="button" class="btn btn-primary fw-bold flex-grow-1" id="addToCartBtn" 
+                                    style="background: #1e293b; padding: 12px 16px; border-radius: 12px; touch-action: manipulation; cursor: pointer;"
                                     <%= !shopIsCurrentlyOpen ? 'disabled' : '' %>>
                                     <i class="fa-solid fa-cart-plus me-2"></i> Add to Cart
                                 </button>
-                                <button class="btn btn-success fw-bold flex-grow-1" id="buyNowBtn" 
-                                    style="background: linear-gradient(135deg, #10b981 0%, #059669 100%); padding: 12px 16px; border: none; border-radius: 12px;"
+                                <button type="button" class="btn btn-success fw-bold flex-grow-1" id="buyNowBtn" 
+                                    style="background: linear-gradient(135deg, #10b981 0%, #059669 100%); padding: 12px 16px; border: none; border-radius: 12px; touch-action: manipulation; cursor: pointer;"
                                     <%= !shopIsCurrentlyOpen ? 'disabled' : '' %>>
                                     <i class="fa-solid fa-bolt me-2"></i> Buy Now
                                 </button>
@@ -365,10 +401,55 @@
                 });
             }
 
+            const selectedSizeInput = document.getElementById('selectedSizeInput');
+            const selectedSizeStockHint = document.getElementById('selectedSizeStockHint');
+            const sizePillBtns = document.querySelectorAll('.size-pill-btn');
+
+            if (sizePillBtns.length > 0 && selectedSizeInput) {
+                const initialBtn = Array.from(sizePillBtns).find(b => b.getAttribute('aria-pressed') === 'true');
+                if (initialBtn && qtyInput) {
+                    qtyInput.setAttribute('max', initialBtn.dataset.stock || '<%= item.quantity %>');
+                }
+                sizePillBtns.forEach(btn => {
+                    btn.addEventListener('click', () => {
+                        if (btn.disabled) return;
+                        const sz = btn.dataset.size || '';
+                        const st = parseInt(btn.dataset.stock || '0', 10);
+                        selectedSizeInput.value = sz;
+                        sizePillBtns.forEach(b => {
+                            const active = b === btn;
+                            b.setAttribute('aria-pressed', active ? 'true' : 'false');
+                            b.style.border = active ? '2px solid #0f172a' : '1px solid #cbd5e1';
+                            if (!b.disabled) {
+                                b.style.background = active ? '#0f172a' : '#ffffff';
+                                b.style.color = active ? '#ffffff' : '#1e293b';
+                            }
+                        });
+                        if (selectedSizeStockHint) {
+                            selectedSizeStockHint.textContent = st > 0 ? `${st} available in ${sz}` : 'Out of Stock';
+                            selectedSizeStockHint.style.color = st > 0 ? '#059669' : '#dc2626';
+                        }
+                        if (qtyInput) {
+                            qtyInput.setAttribute('max', String(Math.max(1, st)));
+                            const cur = parseInt(qtyInput.value || '1', 10);
+                            if (cur > st && st > 0) {
+                                qtyInput.value = String(st);
+                                if (qtyDisplay) qtyDisplay.innerText = String(st);
+                            }
+                        }
+                    });
+                });
+            }
+
             // Add to Cart logic
             async function handleAddToCart(isBuyNow) {
                 const btn = isBuyNow ? document.getElementById('buyNowBtn') : document.getElementById('addToCartBtn');
                 if(!btn) return;
+
+                if (sizePillBtns.length > 0 && selectedSizeInput && !selectedSizeInput.value) {
+                    alert("Please select an available size first.");
+                    return;
+                }
                 
                 const originalHtml = btn.innerHTML;
                 btn.disabled = true;
@@ -377,20 +458,22 @@
                 try {
                     const res = await fetch('/api/cart/add', {
                         method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
+                        headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+                        credentials: 'same-origin',
                         body: JSON.stringify({
-                            itemId: '<%= item._id %>',
-                            itemName: '<%= itemName %>',
-                            itemImage: '<%= itemImg %>',
-                            price: <%= item.price %>,
-                            shopId: '<%= shop._id %>',
-                            shopName: '<%= shop.shopName %>',
-                            quantity: parseInt(qtyInput ? qtyInput.value : 1)
+                            itemId: <%- JSON.stringify(String(item._id)) %>,
+                            itemName: <%- JSON.stringify(String(itemName || 'Product')) %>,
+                            itemImage: <%- JSON.stringify(String(itemImg || '')) %>,
+                            price: <%= Number(item.price) || 0 %>,
+                            shopId: <%- JSON.stringify(String(shop._id)) %>,
+                            shopName: <%- JSON.stringify(String(shop.shopName || 'Shop')) %>,
+                            quantity: parseInt(qtyInput ? qtyInput.value : 1, 10) || 1,
+                            selectedSize: selectedSizeInput ? selectedSizeInput.value : ''
                         })
                     });
 
-                    const data = await res.json();
-                    if (res.ok) {
+                    const data = await res.json().catch(() => ({}));
+                    if (res.ok && data.success !== false) {
                         if (isBuyNow) {
                             window.location.href = '/api/cart';
                         } else {
@@ -404,7 +487,7 @@
                         }
                     } else {
                         if (res.status === 401) {
-                            window.location.href = '/login?redirect=' + encodeURIComponent(window.location.pathname);
+                            window.location.href = '/alreadyLogin?redirect=' + encodeURIComponent(window.location.pathname + window.location.search);
                         } else {
                             alert(data.message || "Failed to add to cart");
                             btn.disabled = false;
@@ -419,15 +502,19 @@
                 }
             }
 
+            const runGuardedAction = (isBuyNow) => {
+                if (typeof requireProfileCompletion === 'function') {
+                    requireProfileCompletion(() => handleAddToCart(isBuyNow));
+                } else {
+                    handleAddToCart(isBuyNow);
+                }
+            };
+
             const atcBtn = document.getElementById('addToCartBtn');
-            if (atcBtn) atcBtn.addEventListener('click', () => {
-                requireProfileCompletion(() => handleAddToCart(false));
-            });
+            if (atcBtn) atcBtn.addEventListener('click', () => runGuardedAction(false));
 
             const buyBtn = document.getElementById('buyNowBtn');
-            if (buyBtn) buyBtn.addEventListener('click', () => {
-                requireProfileCompletion(() => handleAddToCart(true));
-            });
+            if (buyBtn) buyBtn.addEventListener('click', () => runGuardedAction(true));
 
             // Share logic
             const shareBtn = document.getElementById('shareBtn');
@@ -436,12 +523,12 @@
                     if (navigator.share) {
                         try {
                             await navigator.share({
-                                title: '<%= itemName %>',
-                                text: 'Check out this item from <%= shop.shopName %> on Local Bazzar!',
+                                title: <%- JSON.stringify(String(itemName || 'Product')) %>,
+                                text: <%- JSON.stringify('Check out this item from ' + (shop.shopName || 'PASR') + ' on Local Bazzar!') %>,
                                 url: window.location.href
                             });
                         } catch (err) { console.log(err); }
-                    } else {
+                    } else if (navigator.clipboard) {
                         navigator.clipboard.writeText(window.location.href);
                         alert('Link copied to clipboard!');
                     }

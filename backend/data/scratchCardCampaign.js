@@ -9,6 +9,14 @@ const rewardTierSchema = new Schema({
     isBetterLuck: { type: Boolean, default: false }
 }, { _id: false });
 
+const rupeeRewardSlabSchema = new Schema({
+    label: { type: String, default: "Standard Purchase Reward" },
+    minPurchaseAmount: { type: Number, required: true, min: 1, default: 100 },
+    minRewardRupees: { type: Number, required: true, min: 1, default: 1 },
+    maxRewardRupees: { type: Number, required: true, min: 1, default: 10 },
+    validityDays: { type: Number, required: true, min: 1, default: 7 }
+}, { _id: false });
+
 const scratchCardCampaignSchema = new Schema({
     shop: {
         type: Schema.Types.ObjectId,
@@ -34,8 +42,14 @@ const scratchCardCampaignSchema = new Schema({
     },
     rewardType: {
         type: String,
-        enum: ['FIXED', 'RANDOM'],
-        default: 'RANDOM'
+        enum: ['RUPEE_SLABS', 'FIXED', 'RANDOM'],
+        default: 'RUPEE_SLABS'
+    },
+    rupeeRewardSlabs: {
+        type: [rupeeRewardSlabSchema],
+        default: [
+            { label: "Standard Reward", minPurchaseAmount: 100, minRewardRupees: 1, maxRewardRupees: 10, validityDays: 7 }
+        ]
     },
     fixedCoins: {
         type: Number,

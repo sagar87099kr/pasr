@@ -157,6 +157,11 @@
                                 <div class="cart-item-details">
                                     <div class="cart-item-title">
                                         <%= item.name %> &times; <%= item.quantity %>
+                                        <% if (item.selectedSize) { %>
+                                            <span style="display: inline-block; margin-left: 6px; padding: 2px 7px; border-radius: 6px; font-size: 0.72rem; font-weight: 800; background: #eef2ff; color: #3730a3; border: 1px solid #c7d2fe;">
+                                                Size: <%= item.selectedSize %>
+                                            </span>
+                                        <% } %>
                                     </div>
                                     <div class="cart-item-price">₹<%= item.price * item.quantity %>
                                     </div>

@@ -284,11 +284,11 @@
                             <input type="hidden" id="prodQty" value="1" min="1" max="<%= product.quantity %>">
                         </div>
                     </div>
-                    <div class="d-grid gap-2">
-                        <button class="btn btn-success fw-bold" id="addToCartBtn">
+                    <div class="d-grid gap-2" style="position: relative; z-index: 2;">
+                        <button type="button" class="btn btn-success fw-bold" id="addToCartBtn" style="touch-action: manipulation; cursor: pointer;">
                             <i class="fa-solid fa-cart-plus me-1"></i> Add to Cart
                         </button>
-                        <button class="btn btn-primary fw-bold" id="buyNowBtn">
+                        <button type="button" class="btn btn-primary fw-bold" id="buyNowBtn" style="touch-action: manipulation; cursor: pointer;">
                             <i class="fa-solid fa-bolt me-1"></i> Buy Now
                         </button>
                     </div>
@@ -378,9 +378,17 @@
                 const addBtn = document.getElementById('addToCartBtn');
                 const msgDiv = document.getElementById('cartMsg');
 
+                const runGuardedProductAction = (cb) => {
+                    if (typeof requireProfileCompletion === 'function') {
+                        requireProfileCompletion(cb);
+                    } else {
+                        cb();
+                    }
+                };
+
                 if (addBtn) {
                     addBtn.addEventListener('click', () => {
-                        requireProfileCompletion(async () => {
+                        runGuardedProductAction(async () => {
                             const success = await handleAddToCart(false);
                             if (success) window.location.reload();
                         });
@@ -390,7 +398,7 @@
                 const buyBtn = document.getElementById('buyNowBtn');
                 if (buyBtn) {
                     buyBtn.addEventListener('click', () => {
-                        requireProfileCompletion(async () => {
+                        runGuardedProductAction(async () => {
                             const success = await handleAddToCart(true);
                             if (success) window.location.href = '/api/cart';
                         });
@@ -400,25 +408,26 @@
                 async function handleAddToCart(silent) {
                     const btn = silent ? buyBtn : addBtn;
                     const originalHtml = btn.innerHTML;
-                    btn.disabled = true;
-                    if (!silent) buyBtn.disabled = true;
-                    if (silent) addBtn.disabled = true;
+                    if (addBtn) addBtn.disabled = true;
+                    if (buyBtn) buyBtn.disabled = true;
                     
                     btn.innerHTML = `<span class="spinner-border spinner-border-sm me-2"></span> ${silent ? 'Processing...' : 'Adding...'}`;
 
                     try {
                         const res = await fetch('/api/cart/add', {
                             method: 'POST',
+                            credentials: 'same-origin',
                             headers: {
-                                'Content-Type': 'application/json'
+                                'Content-Type': 'application/json',
+                                'Accept': 'application/json'
                             },
                             body: JSON.stringify({
-                                itemId: '<%= product._id %>',
-                                quantity: parseInt(qtyInput.value)
+                                itemId: <%- JSON.stringify(String(product._id)) %>,
+                                quantity: parseInt(qtyInput ? qtyInput.value : 1, 10) || 1
                             })
                         });
 
-                        const data = await res.json();
+                        const data = await res.json().catch(() => ({}));
                         if (res.ok) {
                             return true;
                         } else {
@@ -426,19 +435,26 @@
                                 if (typeof window.showLoginModal === 'function') {
                                     window.showLoginModal();
                                 } else {
-                                    window.location.href = '/login';
+                                    window.location.href = '/alreadyLogin?redirect=' + encodeURIComponent(window.location.pathname + window.location.search);
                                 }
-                            } else {
+                            } else if (typeof showToast === 'function') {
                                 showToast(data.message || 'Failed to add', 'danger');
+                            } else {
+                                alert(data.message || 'Failed to add');
                             }
                             return false;
                         }
                     } catch (e) {
                         console.error(e);
-                        showToast('Error adding to cart', 'danger');
+                        if (typeof showToast === 'function') {
+                            showToast('Error adding to cart', 'danger');
+                        } else {
+                            alert('Error adding to cart');
+                        }
                         return false;
                     } finally {
-                        btn.disabled = false;
+                        if (addBtn) addBtn.disabled = false;
+                        if (buyBtn) buyBtn.disabled = false;
                         btn.innerHTML = originalHtml;
                     }
                 }
@@ -449,14 +465,14 @@
                         if (navigator.share) {
                             try {
                                 await navigator.share({
-                                    title: '<%= product.productName %>',
+                                    title: <%- JSON.stringify(String(product.productName || 'Product')) %>,
                                     text: 'Check out this product on Local Bazzar!',
                                     url: window.location.href
                                 });
                             } catch (err) {
                                 console.log('Error sharing:', err);
                             }
-                        } else {
+                        } else if (navigator.clipboard) {
                             navigator.clipboard.writeText(window.location.href);
                             alert('Product link copied to clipboard!');
                         }

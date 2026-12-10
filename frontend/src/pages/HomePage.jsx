@@ -1,5 +1,6 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import OffersSection from '../components/home/OffersSection';
+import ScratchModal from '../components/ScratchModal';
 import { getRecentlyViewed, saveViewedService } from '../utils/tracking';
 
 const COLORS = {
@@ -367,6 +368,7 @@ export default function HomePage({ isLoggedIn, initialLat, initialLon, initialBa
     const [bazaarSearch, setBazaarSearch] = useState('');
     const [addingToCart, setAddingToCart] = useState({});
     const [isScrolled, setIsScrolled] = useState(false);
+    const [popupScratchCard, setPopupScratchCard] = useState(null);
 
     const scrollContainerRef = useRef(null);
 
@@ -411,6 +413,43 @@ export default function HomePage({ isLoggedIn, initialLat, initialLon, initialBa
 
         fetchDiscovery();
     }, []);
+
+    // Fetch unscratched scratch cards on Home load when logged in -> pop up first undismissed card & sync red dot
+    const fetchHomeScratchCards = useCallback(async () => {
+        if (!isLoggedIn) return;
+        try {
+            const res = await fetch('/api/rewards/my-cards', {
+                credentials: 'same-origin',
+                headers: { Accept: 'application/json' }
+            });
+            if (!res.ok) return;
+            const data = await res.json();
+            if (!data.success) return;
+
+            const unscratched = data.unscratched || [];
+            window.dispatchEvent(
+                new CustomEvent('pasr:rewards-updated', { detail: { unscratchedCount: unscratched.length } })
+            );
+
+            let dismissed = [];
+            try {
+                dismissed = JSON.parse(sessionStorage.getItem('pasr_dismissed_scratch_cards') || '[]');
+            } catch {
+                dismissed = [];
+            }
+
+            const nextCard = unscratched.find((c) => !dismissed.includes(c.cardId || c._id));
+            if (nextCard) {
+                setPopupScratchCard(nextCard);
+            }
+        } catch {
+            // Non-critical for home load
+        }
+    }, [isLoggedIn]);
+
+    useEffect(() => {
+        fetchHomeScratchCards();
+    }, [fetchHomeScratchCards]);
 
     // Fetch Category Items when Category Changes
     useEffect(() => {
@@ -474,24 +513,36 @@ export default function HomePage({ isLoggedIn, initialLat, initialLon, initialBa
         try {
             const res = await fetch('/api/cart/add', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                credentials: 'same-origin',
+                headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
                 body: JSON.stringify({
                     itemId: itemId,
                     quantity: 1
                 })
             });
-            const data = await res.json();
-            if (data.success) {
+            const data = await res.json().catch(() => ({}));
+            if (res.ok && data.success) {
                 // Flash feedback
                 setAddingToCart(prev => ({ ...prev, [itemId]: 'added' }));
+                if (typeof data.cartCount === 'number' && window.updateCartBadge) {
+                    window.updateCartBadge(data.cartCount);
+                }
                 setTimeout(() => {
                     setAddingToCart(prev => ({ ...prev, [itemId]: false }));
                 }, 1200);
+            } else if (res.status === 401) {
+                setAddingToCart(prev => ({ ...prev, [itemId]: false }));
+                window.location.href = `/alreadyLogin?redirect=${encodeURIComponent(window.location.pathname || '/home')}`;
+            } else if (res.status === 400 && data.message && data.message.toLowerCase().includes('size')) {
+                setAddingToCart(prev => ({ ...prev, [itemId]: false }));
+                window.location.href = `/items/${itemId}`;
             } else {
                 setAddingToCart(prev => ({ ...prev, [itemId]: false }));
+                alert(data.message || 'Could not add item to cart');
             }
-        } catch (e) {
+        } catch (err) {
             setAddingToCart(prev => ({ ...prev, [itemId]: false }));
+            alert('Network error. Please try again.');
         }
     };
 
@@ -1297,6 +1348,31 @@ export default function HomePage({ isLoggedIn, initialLat, initialLon, initialBa
                         </div>
                     </div>
                 </div>
+            )}
+
+            {/* ── Home Page Auto Scratch Card Pop-Up ───────────────────────── */}
+            {popupScratchCard && (
+                <ScratchModal
+                    card={popupScratchCard}
+                    onRevealed={() => {
+                        fetchHomeScratchCards();
+                    }}
+                    onClose={(wasRevealed) => {
+                        if (!wasRevealed && popupScratchCard) {
+                            const id = popupScratchCard.cardId || popupScratchCard._id;
+                            try {
+                                const dismissed = JSON.parse(sessionStorage.getItem('pasr_dismissed_scratch_cards') || '[]');
+                                if (!dismissed.includes(id)) {
+                                    dismissed.push(id);
+                                    sessionStorage.setItem('pasr_dismissed_scratch_cards', JSON.stringify(dismissed));
+                                }
+                            } catch {
+                                // Ignore storage errors
+                            }
+                        }
+                        setPopupScratchCard(null);
+                    }}
+                />
             )}
         </div>
     );
