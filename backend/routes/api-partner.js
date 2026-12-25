@@ -268,6 +268,41 @@ router.get("/partner/my-profiles", verifyToken, async (req, res) => {
     }
 });
 
+// GET /api/shop/orders/pending - Lightweight poll for incoming unaccepted orders
+router.get("/shop/orders/pending", verifyToken, async (req, res) => {
+    try {
+        const shopId = req.query.shopId;
+        if (!shopId) return res.status(400).json({ success: false, message: "Missing shopId" });
+
+        const shop = await Shop.findOne({ _id: shopId, owner: req.user._id }).select('_id').lean();
+        if (!shop) return res.status(403).json({ success: false, message: "Forbidden" });
+
+        const orders = await Order.find({
+            shopId,
+            orderStatus: { $in: ['CREATED', 'ORDER_SHARED'] },
+            $nor: [{ paymentType: 'PREPAID', paymentStatus: 'PENDING' }]
+        })
+            .select('-__v')
+            .populate("customerId", "name username")
+            .populate({
+                path: "items.itemId",
+                select: "name img.url product",
+                populate: { path: "product", select: "productName img.url productImage" }
+            })
+            .sort({ createdAt: 1 })
+            .limit(20)
+            .lean();
+
+        const mappedOrders = orders.map(obj => ({
+            ...obj,
+            totalAmount: obj.subtotalAmount || obj.totalAmount
+        }));
+        res.json({ success: true, orders: mappedOrders });
+    } catch (e) {
+        res.status(500).json({ success: false, message: e.message });
+    }
+});
+
 // GET /api/shop/orders
 router.get("/shop/orders", verifyToken, async (req, res) => {
     try {
@@ -866,7 +901,7 @@ router.post("/shop/orders/verify-otp", verifyToken, async (req, res) => {
 // PUT /api/shop/orders/:id/status
 router.put("/shop/orders/:id/status", verifyToken, async (req, res) => {
     try {
-        const { status, shopId } = req.body;
+        const { status, shopId, reason } = req.body;
         if (!status || !shopId) return res.status(400).json({ success: false, message: "Missing fields" });
 
         const shop = await Shop.findOne({ _id: shopId, owner: req.user._id });
@@ -918,7 +953,9 @@ router.put("/shop/orders/:id/status", verifyToken, async (req, res) => {
                 );
             }
             
-            lockedOrder.cancellationReason = "Cancelled by Shop";
+            lockedOrder.cancellationReason = (typeof reason === 'string' && reason.trim())
+                ? reason.trim()
+                : (status === 'REJECTED' ? "Rejected by Shop" : "Cancelled by Shop");
             await lockedOrder.save();
         }
 

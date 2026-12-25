@@ -45,7 +45,7 @@ const orderSchema = new Schema({
 
     orderStatus: {
         type: String,
-        enum: ['CREATED', 'PENDING_PAYMENT', 'ORDER_SHARED', 'ACCEPTED', 'PACKED', 'READY_FOR_DELIVERY', 'BROADCAST', 'ASSIGNED', 'OUT_FOR_DELIVERY', 'COMPLETED', 'CANCELLED'],
+        enum: ['CREATED', 'PENDING_PAYMENT', 'ORDER_SHARED', 'ACCEPTED', 'PACKED', 'READY_FOR_DELIVERY', 'BROADCAST', 'ASSIGNED', 'OUT_FOR_DELIVERY', 'COMPLETED', 'CANCELLED', 'REJECTED'],
         default: 'ORDER_SHARED'
     },
     
