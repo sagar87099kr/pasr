@@ -229,8 +229,9 @@ let todayVisitsCache = { date: '', count: 0, lastFetched: 0 };
 
 // Global middleware
 app.use(async (req, res, next) => {
-  // Skip EJS-only navbar & visitor analytics DB overhead on JSON /api requests
-  if (req.path.startsWith('/api/')) {
+  // Skip EJS-only navbar & visitor analytics DB overhead on JSON /api requests (allow browser GET /api/cart page render)
+  const isBrowserCartPage = req.method === 'GET' && req.path === '/api/cart' && !req.xhr && !(req.headers.accept && req.headers.accept.includes('application/json'));
+  if (req.path.startsWith('/api/') && !isBrowserCartPage) {
     return next();
   }
 

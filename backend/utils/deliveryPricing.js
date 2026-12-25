@@ -48,18 +48,41 @@ function isQuickOrPerishableItem(item) {
 /**
  * Returns true during night food-delivery hours: 9:00 PM to 9:00 AM IST (istHour >= 21 || istHour < 9).
  */
-function isNightDeliveryWindow(now = new Date()) {
+function isNightDeliveryWindow(now = new Date(), startHour = 21, endHour = 9) {
     const istOffsetMs = 5.5 * 60 * 60 * 1000;
     const istDate = new Date(now.getTime() + istOffsetMs);
     const istHour = istDate.getUTCHours();
-    return istHour >= 21 || istHour < 9;
+    const s = Number(startHour);
+    const e = Number(endHour);
+    if (s === e) return true;
+    if (s > e) {
+        return istHour >= s || istHour < e;
+    }
+    return istHour >= s && istHour < e;
+}
+
+function normalizeShopDeliverySettings(shop) {
+    const raw = (shop && shop.homeDeliverySettings) || {};
+    return {
+        useCustomPricing: Boolean(raw.useCustomPricing),
+        baseCharge: Math.max(0, Number(raw.baseCharge ?? 20)),
+        baseKm: Math.max(1, Number(raw.baseKm ?? 2)),
+        extraPerKmCharge: Math.max(0, Number(raw.extraPerKmCharge ?? 10)),
+        minOrderAmount: Math.max(0, Number(raw.minOrderAmount ?? 0)),
+        freeDeliveryAbove: Math.max(0, Number(raw.freeDeliveryAbove ?? 0)),
+        rainModeEnabled: Boolean(raw.rainModeEnabled),
+        rainFee: Math.max(0, Number(raw.rainFee ?? 15)),
+        lateNightFeeEnabled: Boolean(raw.lateNightFeeEnabled),
+        lateNightFee: Math.max(0, Number(raw.lateNightFee ?? 20)),
+        lateNightStartHour: Number.isFinite(Number(raw.lateNightStartHour)) ? Number(raw.lateNightStartHour) : 21,
+        lateNightEndHour: Number.isFinite(Number(raw.lateNightEndHour)) ? Number(raw.lateNightEndHour) : 9,
+        deliveryNote: String(raw.deliveryNote || '').trim(),
+        serviceAreaRadius: Math.max(1, Number((shop && shop.serviceAreaRadius) ?? 10))
+    };
 }
 
 /**
- * Evaluates food-delivery minimum order, night delivery eligibility, & free-delivery rules.
- * - Food categories require minimum ₹100 subtotal for Home Delivery (other categories have no minimum).
- * - Food categories and urgent/quick/ice-cream items never qualify for Free Home Delivery regardless of order total.
- * - Food orders allow Home Delivery in the night (9 PM - 9 AM IST) with +₹10 night surcharge, and ₹10/km beyond 2 km.
+ * Evaluates delivery minimum order, night delivery eligibility, custom shop rules & free-delivery rules.
  */
 function evaluateDeliveryPolicy({ shop, dbItems = [], cartItems = [], subtotalAmount = 0, now = new Date() } = {}) {
     const isFoodShop = isFoodShopCategory(shop?.category);
@@ -67,33 +90,48 @@ function evaluateDeliveryPolicy({ shop, dbItems = [], cartItems = [], subtotalAm
         isFoodShop ||
         dbItems.some(isFoodOrderItem) ||
         cartItems.some(isFoodOrderItem);
-    const isNightHours = isNightDeliveryWindow(now);
+    const shopSettings = normalizeShopDeliverySettings(shop);
+    const nightStart = shopSettings.useCustomPricing ? shopSettings.lateNightStartHour : 21;
+    const nightEnd = shopSettings.useCustomPricing ? shopSettings.lateNightEndHour : 9;
+    const isNightHours = isNightDeliveryWindow(now, nightStart, nightEnd);
     const hasQuickOrIceCreamItem =
         dbItems.some(isQuickOrPerishableItem) ||
         cartItems.some(isQuickOrPerishableItem);
 
     const shopAllowsFreeDelivery = !shop || shop.allowFreeDelivery !== false;
-    const allowFreeDelivery = shopAllowsFreeDelivery && !isFoodShop && !hasQuickOrIceCreamItem;
+    const isCustomShop = shopSettings.useCustomPricing;
 
-    const minOrderAmount = isFoodShop ? FOOD_MIN_HOME_DELIVERY_AMOUNT : 0;
+    // When a shop owner manages their own delivery settings:
+    // - They decide their own minimum order amount (0 = any bill allowed)
+    // - They decide whether and above what amount delivery is free (PASR 1st-order free promo does not override shop charges)
+    const allowPasrFirstOrderFree = !isCustomShop && shopAllowsFreeDelivery && !isFoodShop && !hasQuickOrIceCreamItem;
+    const allowFreeDelivery = isCustomShop
+        ? shopSettings.freeDeliveryAbove > 0
+        : (shopAllowsFreeDelivery && !isFoodShop && !hasQuickOrIceCreamItem);
+
+    const minOrderAmount = isCustomShop
+        ? shopSettings.minOrderAmount
+        : (isFoodShop ? FOOD_MIN_HOME_DELIVERY_AMOUNT : 0);
     const numericSubtotal = Number(subtotalAmount) || 0;
     const meetsMinimumOrder = numericSubtotal >= minOrderAmount;
     const minOrderShortfall = meetsMinimumOrder ? 0 : Math.ceil(minOrderAmount - numericSubtotal);
     const minOrderErrorMessage = !meetsMinimumOrder
-        ? `Minimum order for food home delivery is ₹${minOrderAmount}. Please add at least ₹${minOrderAmount} worth of items (₹${minOrderShortfall} more) to proceed.`
+        ? `Minimum order for home delivery at ${shop?.shopName || 'this shop'} is ₹${minOrderAmount}. Please add ₹${minOrderShortfall} more to proceed.`
         : null;
 
     return {
         isFoodShop,
         isFoodOrder,
         isNightHours,
-        allowNightDelivery: isFoodOrder,
+        allowNightDelivery: isFoodOrder || (isCustomShop && shopSettings.lateNightFeeEnabled),
         hasQuickOrIceCreamItem,
         allowFreeDelivery,
+        allowPasrFirstOrderFree,
         minOrderAmount,
         meetsMinimumOrder,
         minOrderShortfall,
-        minOrderErrorMessage
+        minOrderErrorMessage,
+        shopSettings
     };
 }
 
@@ -118,6 +156,8 @@ function calculateDeliveryPricing(distanceKm, selectedCharge = null, options = {
 
     const isFoodOrder = Boolean(options && options.isFoodOrder);
     const isNightHours = Boolean(options && options.isNightHours);
+    const shopSettings = options && options.shopSettings ? options.shopSettings : null;
+    const usingCustomPricing = Boolean(shopSettings && shopSettings.useCustomPricing);
 
     // Treat 0 distance (same location or very close) as 0.1 km minimum
     if (distanceKm === 0) distanceKm = 0.1;
@@ -125,16 +165,35 @@ function calculateDeliveryPricing(distanceKm, selectedCharge = null, options = {
     // 2. Auto-round distance up (e.g. 1.2 -> 2 km, minimum 1 km)
     const roundedDistance = Math.max(1, Math.ceil(distanceKm));
 
-    // 3. Per-km rate: ₹5/km default; for food orders strictly > 2 km, ₹10/km
-    const ratePerKm = (isFoodOrder && distanceKm > FOOD_BASE_RANGE_KM)
-        ? FOOD_OVER_2KM_RATE_PER_KM
-        : RATE_PER_KM;
-    const distanceCharge = roundedDistance * ratePerKm;
+    let ratePerKm;
+    let distanceCharge;
+    let nightCharge = 0;
+    let rainCharge = 0;
 
-    // 4. Night surcharge (+₹10 strictly for food orders during 9 PM - 9 AM IST)
-    const nightCharge = (isFoodOrder && isNightHours) ? NIGHT_FOOD_SURCHARGE : 0;
+    if (usingCustomPricing) {
+        const baseKm = Math.max(1, Number(shopSettings.baseKm || 2));
+        const baseCharge = Math.max(0, Number(shopSettings.baseCharge || 0));
+        const extraPerKm = Math.max(0, Number(shopSettings.extraPerKmCharge || 0));
+        const extraKm = Math.max(0, roundedDistance - baseKm);
 
-    const standardCharge = distanceCharge + nightCharge;
+        ratePerKm = extraPerKm > 0 ? extraPerKm : 0;
+        distanceCharge = baseCharge + extraKm * extraPerKm;
+        rainCharge = shopSettings.rainModeEnabled ? Math.max(0, Number(shopSettings.rainFee || 0)) : 0;
+        nightCharge = (shopSettings.lateNightFeeEnabled && isNightHours)
+            ? Math.max(0, Number(shopSettings.lateNightFee || 0))
+            : 0;
+    } else {
+        // 3. Default PASR Per-km rate: ₹5/km default; for food orders strictly > 2 km, ₹10/km
+        ratePerKm = (isFoodOrder && distanceKm > FOOD_BASE_RANGE_KM)
+            ? FOOD_OVER_2KM_RATE_PER_KM
+            : RATE_PER_KM;
+        distanceCharge = roundedDistance * ratePerKm;
+
+        // 4. Default Night surcharge (+₹10 strictly for food orders during 9 PM - 9 AM IST)
+        nightCharge = (isFoodOrder && isNightHours) ? NIGHT_FOOD_SURCHARGE : 0;
+    }
+
+    const standardCharge = distanceCharge + nightCharge + rainCharge;
     const customerChargeOptions = [standardCharge];
 
     let customerCharge = standardCharge;
@@ -154,17 +213,22 @@ function calculateDeliveryPricing(distanceKm, selectedCharge = null, options = {
     // Partner Profit
     const partnerProfit = partnerEarning - estimatedFuelCost;
 
-    // Dynamic Free delivery threshold (Only eligible for non-food <= 5 km)
-    const freeDeliveryThreshold = (!isFoodOrder && roundedDistance <= 5)
+    // Dynamic Free delivery threshold (Only eligible for non-food <= 5 km, or shop's custom threshold if set)
+    let freeDeliveryThreshold = (!isFoodOrder && roundedDistance <= 5)
         ? Math.max(150, 150 + (roundedDistance - 1) * 50)
         : null;
+    if (usingCustomPricing) {
+        freeDeliveryThreshold = shopSettings.freeDeliveryAbove > 0 ? Number(shopSettings.freeDeliveryAbove) : null;
+    }
 
     return {
         distance: roundedDistance,        // The rounded distance used for calculation
         rawDistance: Number(distanceKm.toFixed(2)), // Original precise distance
         ratePerKm,
         distanceCharge,
+        rainCharge,
         nightCharge,
+        usingCustomPricing,
         isFoodOrder,
         isNightHours,
         customerChargeOptions,            // Array of selectable delivery charges
@@ -186,6 +250,7 @@ module.exports = {
     isFoodOrderItem,
     isQuickOrPerishableItem,
     isNightDeliveryWindow,
+    normalizeShopDeliverySettings,
     evaluateDeliveryPolicy,
     calculateDeliveryPricing
 };

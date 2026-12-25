@@ -423,6 +423,199 @@ router.put("/shop/settings", verifyToken, async (req, res) => {
     }
 });
 
+// ==========================================
+// MANAGE HOME DELIVERY (SHOP-OWNER MANAGED)
+// ==========================================
+
+// GET /api/shop/home-delivery
+router.get("/shop/home-delivery", verifyToken, async (req, res) => {
+    try {
+        const { shopId } = req.query;
+        if (!shopId) return res.status(400).json({ success: false, message: "Missing shopId" });
+
+        const shop = await Shop.findOne({ _id: shopId, owner: req.user._id })
+            .select("shopName homeDeliveryAvailable deliveryEnabled serviceAreaRadius homeDeliverySettings category")
+            .lean();
+        if (!shop) return res.status(403).json({ success: false, message: "Forbidden" });
+
+        const { normalizeShopDeliverySettings } = require("../utils/deliveryPricing");
+        const homeDeliverySettings = normalizeShopDeliverySettings(shop);
+
+        const limit = Math.min(300, Math.max(1, parseInt(req.query.limit, 10) || 150));
+
+        const orders = await Order.find({
+            shopId: shop._id,
+            deliveryType: "HOME_DELIVERY",
+            $nor: [{ paymentType: "PREPAID", paymentStatus: "PENDING" }, { orderStatus: "PENDING_PAYMENT" }]
+        })
+            .select("-__v")
+            .populate("customerId", "name username address")
+            .populate("deliveryPartnerId", "fullName phoneNumber")
+            .sort({ createdAt: -1 })
+            .limit(limit)
+            .lean();
+
+        const mappedOrders = orders.map(o => ({
+            ...o,
+            customerPhone: o.customerPhone || (o.customerId && o.customerId.username ? String(o.customerId.username) : ""),
+            customerName: o.customerName && o.customerName !== "Guest"
+                ? o.customerName
+                : (o.customerId && o.customerId.name ? o.customerId.name : "Customer"),
+            itemsCount: Array.isArray(o.items) ? o.items.reduce((acc, it) => acc + (it.quantity || 1), 0) : 0
+        }));
+
+        res.json({
+            success: true,
+            shopName: shop.shopName,
+            homeDeliveryAvailable: shop.homeDeliveryAvailable !== false,
+            serviceAreaRadius: homeDeliverySettings.serviceAreaRadius,
+            homeDeliverySettings,
+            orders: mappedOrders
+        });
+    } catch (e) {
+        res.status(500).json({ success: false, message: e.message });
+    }
+});
+
+// PUT /api/shop/home-delivery/toggle
+router.put("/shop/home-delivery/toggle", verifyToken, async (req, res) => {
+    try {
+        const { shopId, homeDeliveryAvailable } = req.body;
+        if (!shopId) return res.status(400).json({ success: false, message: "Missing shopId" });
+        if (typeof homeDeliveryAvailable !== "boolean") {
+            return res.status(400).json({ success: false, message: "homeDeliveryAvailable boolean is required" });
+        }
+
+        const shop = await Shop.findOneAndUpdate(
+            { _id: shopId, owner: req.user._id },
+            { $set: { homeDeliveryAvailable } },
+            { new: true }
+        ).select("shopName homeDeliveryAvailable").lean();
+
+        if (!shop) return res.status(404).json({ success: false, message: "Shop not found" });
+
+        res.json({
+            success: true,
+            homeDeliveryAvailable: shop.homeDeliveryAvailable !== false,
+            message: shop.homeDeliveryAvailable
+                ? "Home delivery is now AVAILABLE for customers."
+                : "Home delivery is now marked NOT AVAILABLE for customers."
+        });
+    } catch (e) {
+        res.status(500).json({ success: false, message: e.message });
+    }
+});
+
+// PUT /api/shop/home-delivery/settings (Fix delivery charges, rain mode, night fees & requirements)
+router.put("/shop/home-delivery/settings", verifyToken, async (req, res) => {
+    try {
+        const { shopId } = req.body;
+        if (!shopId) return res.status(400).json({ success: false, message: "Missing shopId" });
+
+        const shop = await Shop.findOne({ _id: shopId, owner: req.user._id });
+        if (!shop) return res.status(404).json({ success: false, message: "Shop not found" });
+
+        const { normalizeShopDeliverySettings } = require("../utils/deliveryPricing");
+        const current = normalizeShopDeliverySettings(shop);
+
+        const clampNum = (val, fallback, min = 0, max = 100000) => {
+            if (val === undefined || val === null || val === "") return fallback;
+            const n = Number(val);
+            if (!Number.isFinite(n)) return fallback;
+            return Math.min(max, Math.max(min, n));
+        };
+
+        const body = req.body;
+        const nextSettings = {
+            useCustomPricing: typeof body.useCustomPricing === "boolean" ? body.useCustomPricing : current.useCustomPricing,
+            baseCharge: clampNum(body.baseCharge, current.baseCharge, 0, 5000),
+            baseKm: clampNum(body.baseKm, current.baseKm, 1, 50),
+            extraPerKmCharge: clampNum(body.extraPerKmCharge, current.extraPerKmCharge, 0, 1000),
+            minOrderAmount: clampNum(body.minOrderAmount, current.minOrderAmount, 0, 50000),
+            freeDeliveryAbove: clampNum(body.freeDeliveryAbove, current.freeDeliveryAbove, 0, 100000),
+            rainModeEnabled: typeof body.rainModeEnabled === "boolean" ? body.rainModeEnabled : current.rainModeEnabled,
+            rainFee: clampNum(body.rainFee, current.rainFee, 0, 1000),
+            lateNightFeeEnabled: typeof body.lateNightFeeEnabled === "boolean" ? body.lateNightFeeEnabled : current.lateNightFeeEnabled,
+            lateNightFee: clampNum(body.lateNightFee, current.lateNightFee, 0, 1000),
+            lateNightStartHour: Math.round(clampNum(body.lateNightStartHour, current.lateNightStartHour, 0, 23)),
+            lateNightEndHour: Math.round(clampNum(body.lateNightEndHour, current.lateNightEndHour, 0, 23)),
+            deliveryNote: body.deliveryNote !== undefined
+                ? String(body.deliveryNote || "").trim().slice(0, 160)
+                : current.deliveryNote
+        };
+
+        shop.homeDeliverySettings = nextSettings;
+        if (body.serviceAreaRadius !== undefined && body.serviceAreaRadius !== "") {
+            shop.serviceAreaRadius = clampNum(body.serviceAreaRadius, shop.serviceAreaRadius || 10, 1, 100);
+        }
+
+        await shop.save();
+
+        const normalized = normalizeShopDeliverySettings(shop);
+        res.json({
+            success: true,
+            serviceAreaRadius: normalized.serviceAreaRadius,
+            homeDeliverySettings: normalized,
+            message: "Home delivery charges & requirements saved successfully."
+        });
+    } catch (e) {
+        res.status(500).json({ success: false, message: e.message });
+    }
+});
+
+// POST /api/shop/home-delivery/orders/:id/dispatch (Owner marks order out for self-delivery)
+router.post("/shop/home-delivery/orders/:id/dispatch", verifyToken, async (req, res) => {
+    try {
+        const { shopId } = req.body;
+        if (!shopId) return res.status(400).json({ success: false, message: "Missing shopId" });
+
+        const shop = await Shop.findOne({ _id: shopId, owner: req.user._id }).select("_id shopName").lean();
+        if (!shop) return res.status(403).json({ success: false, message: "Forbidden" });
+
+        const isObjectId = /^[0-9a-fA-F]{24}$/.test(req.params.id);
+        const query = isObjectId ? { _id: req.params.id, shopId: shop._id } : { orderId: req.params.id, shopId: shop._id };
+
+        const existing = await Order.findOne(query);
+        if (!existing) return res.status(404).json({ success: false, message: "Order not found" });
+        if (existing.deliveryType !== "HOME_DELIVERY") {
+            return res.status(400).json({ success: false, message: "Only Home Delivery orders can be dispatched." });
+        }
+        if (["CANCELLED", "COMPLETED", "OUT_FOR_DELIVERY"].includes(existing.orderStatus)) {
+            return res.status(400).json({
+                success: false,
+                message: existing.orderStatus === "OUT_FOR_DELIVERY"
+                    ? "Order is already out for delivery."
+                    : `Cannot dispatch order in ${existing.orderStatus} status.`
+            });
+        }
+
+        const updatedOrder = await Order.findOneAndUpdate(
+            { _id: existing._id, orderStatus: existing.orderStatus },
+            {
+                $set: {
+                    selfDelivery: true,
+                    orderStatus: "OUT_FOR_DELIVERY"
+                }
+            },
+            { new: true }
+        );
+
+        if (!updatedOrder) {
+            return res.status(409).json({ success: false, message: "Order state changed concurrently. Please refresh." });
+        }
+
+        orderBus.emit("ORDER_OUT_FOR_DELIVERY", updatedOrder);
+
+        res.json({
+            success: true,
+            message: "Order marked as Out for Delivery (Shop Self Delivery).",
+            order: updatedOrder
+        });
+    } catch (e) {
+        res.status(500).json({ success: false, message: e.message });
+    }
+});
+
 // GET /api/shop/dashboard
 router.get("/shop/dashboard", verifyToken, async (req, res) => {
     try {
@@ -498,6 +691,77 @@ router.get("/shop/dashboard", verifyToken, async (req, res) => {
                                     0
                                 ]
                             }
+                        },
+                        pendingSettlementCount: {
+                            $sum: {
+                                $cond: [
+                                    { $and: [{ $eq: ["$orderStatus", "COMPLETED"] }, { $eq: ["$settlementStatus", "PENDING"] }] },
+                                    1,
+                                    0
+                                ]
+                            }
+                        },
+                        paymentToReceive: {
+                            $sum: {
+                                $cond: [
+                                    { $and: [{ $eq: ["$orderStatus", "COMPLETED"] }, { $eq: ["$settlementStatus", "PENDING"] }] },
+                                    {
+                                        $cond: [
+                                            {
+                                                $or: [
+                                                    { $in: ["$deliveryType", ["Self Pickup", "SELF_PICKUP", "SHOP_PICKUP"]] },
+                                                    { $and: [{ $eq: ["$selfDelivery", true] }, { $ne: ["$paymentType", "PREPAID"] }] }
+                                                ]
+                                            },
+                                            { $ifNull: ["$coinDiscount", 0] },
+                                            {
+                                                $add: [
+                                                    { $ifNull: ["$subtotalAmount", { $add: [{ $ifNull: ["$totalAmount", 0] }, { $ifNull: ["$coinDiscount", 0] }] }] },
+                                                    {
+                                                        $cond: [
+                                                            { $and: [{ $eq: ["$selfDelivery", true] }, { $eq: ["$paymentType", "PREPAID"] }] },
+                                                            { $ifNull: ["$deliveryCharge", 0] },
+                                                            0
+                                                        ]
+                                                    }
+                                                ]
+                                            }
+                                        ]
+                                    },
+                                    0
+                                ]
+                            }
+                        },
+                        requestedPayout: {
+                            $sum: {
+                                $cond: [
+                                    { $and: [{ $eq: ["$orderStatus", "COMPLETED"] }, { $eq: ["$settlementStatus", "REQUESTED"] }] },
+                                    {
+                                        $cond: [
+                                            {
+                                                $or: [
+                                                    { $in: ["$deliveryType", ["Self Pickup", "SELF_PICKUP", "SHOP_PICKUP"]] },
+                                                    { $and: [{ $eq: ["$selfDelivery", true] }, { $ne: ["$paymentType", "PREPAID"] }] }
+                                                ]
+                                            },
+                                            { $ifNull: ["$coinDiscount", 0] },
+                                            {
+                                                $add: [
+                                                    { $ifNull: ["$subtotalAmount", { $add: [{ $ifNull: ["$totalAmount", 0] }, { $ifNull: ["$coinDiscount", 0] }] }] },
+                                                    {
+                                                        $cond: [
+                                                            { $and: [{ $eq: ["$selfDelivery", true] }, { $eq: ["$paymentType", "PREPAID"] }] },
+                                                            { $ifNull: ["$deliveryCharge", 0] },
+                                                            0
+                                                        ]
+                                                    }
+                                                ]
+                                            }
+                                        ]
+                                    },
+                                    0
+                                ]
+                            }
                         }
                     }
                 }
@@ -513,7 +777,10 @@ router.get("/shop/dashboard", verifyToken, async (req, res) => {
             delivered: 0,
             revenue: 0,
             totalAmountSellToday: 0,
-            totalAmountSellThisMonth: 0
+            totalAmountSellThisMonth: 0,
+            pendingSettlementCount: 0,
+            paymentToReceive: 0,
+            requestedPayout: 0
         };
 
         res.json({
@@ -527,6 +794,9 @@ router.get("/shop/dashboard", verifyToken, async (req, res) => {
                 revenue: stats.revenue,
                 totalAmountSellToday: stats.totalAmountSellToday,
                 totalAmountSellThisMonth: stats.totalAmountSellThisMonth,
+                pendingSettlementCount: stats.pendingSettlementCount,
+                paymentToReceive: stats.paymentToReceive,
+                requestedPayout: stats.requestedPayout,
                 totalProductsCount,
                 averagePreparationTime: 15
             }
@@ -553,6 +823,10 @@ router.post("/shop/orders/verify-otp", verifyToken, async (req, res) => {
         }
 
         order.orderStatus = 'COMPLETED';
+        order.deliveredAt = new Date();
+        if (order.paymentType === 'COD') {
+            order.paymentStatus = 'COLLECTED';
+        }
         await order.save();
 
         // Emit COMPLETED event to trigger customer notification
@@ -1820,7 +2094,10 @@ router.delete("/shop/products/:id", verifyToken, async (req, res) => {
 
 router.post("/shop/request-payout", verifyToken, async (req, res) => {
     try {
-        const shop = await Shop.findOne({ owner: req.user._id });
+        const targetShopId = req.body?.shopId || req.query?.shopId;
+        const shop = targetShopId
+            ? await Shop.findOne({ _id: targetShopId, owner: req.user._id })
+            : await Shop.findOne({ owner: req.user._id });
         if (!shop) {
             return res.status(404).json({ success: false, message: "Shop not found." });
         }
@@ -1843,11 +2120,17 @@ router.post("/shop/request-payout", verifyToken, async (req, res) => {
 
         for (let order of unsettledOrders) {
             let earningsForShop = 0;
-            const isSelfPickup = !!order.selfDelivery || order.deliveryType === 'Self Pickup' || order.deliveryType === 'SELF_PICKUP' || order.deliveryType === 'SHOP_PICKUP';
+            const isSelfHandledCash =
+                (!!order.selfDelivery && order.paymentType !== 'PREPAID') ||
+                order.deliveryType === 'Self Pickup' ||
+                order.deliveryType === 'SELF_PICKUP' ||
+                order.deliveryType === 'SHOP_PICKUP';
             const actualItemPrice = order.subtotalAmount || ((order.totalAmount || 0) + (order.coinDiscount || 0));
 
-            if (isSelfPickup) {
+            if (isSelfHandledCash) {
                 earningsForShop = order.coinDiscount || 0;
+            } else if (order.selfDelivery && order.paymentType === 'PREPAID') {
+                earningsForShop = actualItemPrice + (order.deliveryCharge || 0);
             } else {
                 earningsForShop = actualItemPrice;
             }

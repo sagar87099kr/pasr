@@ -235,7 +235,7 @@ router.get("/home", catchAsync(async (req, res) => {
         shopQuery.bazaar = bz ? bz._id : bazaar;
     }
     const nearbyShops = await Shop.find(shopQuery)
-        .select('shopName category location shopImage isVerified openingTime closingTime')
+        .select('shopName category location shopImage isVerified openingTime closingTime homeDeliveryAvailable')
         .limit(8)
         .lean();
 

@@ -1,4 +1,5 @@
 <% layout('layoutes/boilerplate') -%>
+<% var _cu = (typeof currUser !== 'undefined' && currUser) ? currUser : {}; %>
 
     <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
     <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
@@ -619,10 +620,11 @@
                                         const istOffsetMs = 5.5 * 60 * 60 * 1000;
                                         const nowIST = new Date(now.getTime() + istOffsetMs);
                                         const istH = nowIST.getUTCHours();
-                                        const isVIPUser = (typeof currUser !== 'undefined' && currUser && String(currUser.username) === '7979082525');
+                                        const isVIPUser = String(_cu.username || '') === '7979082525';
                                         const isNightIST = (istH < 9 || istH >= 21);
                                         const isFoodGroup = (typeof foodShopIds !== 'undefined' && Array.isArray(foodShopIds) && foodShopIds.includes(String(shopId))) || group.items.some(i => i.isFoodOrder === true);
-                                        const canHomeDeliver = isVIPUser || isFoodGroup || !isNightIST;
+                                        const shopHomeDeliveryDisabled = (typeof homeDeliveryDisabledShopIds !== 'undefined' && Array.isArray(homeDeliveryDisabledShopIds) && homeDeliveryDisabledShopIds.includes(String(shopId))) || group.items.some(i => i.homeDeliveryAvailable === false);
+                                        const canHomeDeliver = !shopHomeDeliveryDisabled && (isVIPUser || isFoodGroup || !isNightIST);
                                     %>
                                     <div class="delivery-type-toggle">
                                         <button class="delivery-opt-btn <%= !canHomeDeliver ? 'active' : '' %>" data-shopid="<%= shopId %>"
@@ -633,10 +635,12 @@
                                         <button class="delivery-opt-btn <%= canHomeDeliver ? 'active' : '' %>" data-shopid="<%= shopId %>"
                                             data-type="HOME_DELIVERY" <% if (!canHomeDeliver) { %>disabled style="opacity: 0.6; cursor: not-allowed;"<% } %>>
                                             <span class="opt-icon">🚚</span> Home Delivery
-                                            <% if (!canHomeDeliver) { %>
+                                            <% if (shopHomeDeliveryDisabled) { %>
+                                                <div style="font-size: 10px; color: #dc2626; margin-top: 4px;">(Home Delivery Not Available)</div>
+                                            <% } else if (!canHomeDeliver) { %>
                                                 <div style="font-size: 10px; color: #dc2626; margin-top: 4px;">(Available 9 AM to 9 PM)</div>
                                             <% } else if (isFoodGroup && isNightIST) { %>
-                                                <div style="font-size: 10px; color: #b45309; margin-top: 4px;">(Night Food Delivery: +₹10)</div>
+                                                <div style="font-size: 10px; color: #b45309; margin-top: 4px;">(Night Delivery Fee Applies)</div>
                                             <% } %>
                                         </button>
                                     </div>
@@ -668,9 +672,9 @@
                                     <!-- Referral Coins Option -->
                                     <div class="summary-row coin-usage-row" style="margin-top: 10px; padding-top: 10px; border-top: 1px dashed #e2e8f0; display: flex; justify-content: space-between; align-items: center;">
                                         <div style="display: flex; align-items: center; gap: 8px;">
-                                            <input type="checkbox" id="useCoins-<%= shopId %>" class="form-check-input m-0 use-coins-chk" data-shopid="<%= shopId %>" <% if(!currUser.coins || currUser.coins <= 0) { %>disabled<% } %>>
+                                            <input type="checkbox" id="useCoins-<%= shopId %>" class="form-check-input m-0 use-coins-chk" data-shopid="<%= shopId %>" <% if(!_cu.coins || _cu.coins <= 0) { %>disabled<% } %>>
                                             <label for="useCoins-<%= shopId %>" style="font-size: 14px; font-weight: 600; color: #475569; margin: 0; cursor: pointer;">
-                                                Use Coins <span style="font-weight: 800; color: #f59e0b;">(Bal: <i class="fa-solid fa-coins"></i> <span class="user-coin-balance"><%= currUser.coins || 0 %></span>)</span>
+                                                Use Coins <span style="font-weight: 800; color: #f59e0b;">(Bal: <i class="fa-solid fa-coins"></i> <span class="user-coin-balance"><%= _cu.coins || 0 %></span>)</span>
                                             </label>
                                         </div>
                                         <span class="coin-discount-amt" style="color: #059669; font-weight: 700; display: none;">-₹0</span>
@@ -689,19 +693,19 @@
                                                 <i class="fa-solid fa-user"></i>
                                                 <span class="user-info-label">Name:</span>
                                                 <span>
-                                                    <%= currUser.name %>
+                                                    <%= _cu.name || '' %>
                                                 </span>
                                             </div>
                                             <div class="user-info-item">
                                                 <i class="fa-solid fa-phone"></i>
                                                 <span class="user-info-label">Phone:</span>
-                                                <span>+91 <%= currUser.username %></span>
+                                                <span>+91 <%= _cu.username || '' %></span>
                                             </div>
                                             <div class="user-info-item">
                                                 <i class="fa-solid fa-location-dot"></i>
                                                 <span class="user-info-label">Deliver to:</span>
                                                 <span class="current-address-text">
-                                                    <%= currUser.address || 'Address not set' %>
+                                                    <%= _cu.address || 'Address not set' %>
                                                 </span>
                                             </div>
                                             <button type="button" class="btn-change-addr open-addr-modal"
@@ -723,17 +727,17 @@
                                     </div>
 
 
-                                    <% if (currUser && currUser.mandatoryOnlineOrdersCount > 0) { %>
+                                    <% if (_cu.mandatoryOnlineOrdersCount > 0) { %>
                                         <div class="alert alert-danger mt-3 p-2" style="font-size: 13px;">
-                                            <i class="fa-solid fa-triangle-exclamation me-1"></i> <strong>Penalty Active:</strong> Since you have cancelled your orders continuously, you need to pay online first to receive this order. Complete <strong><%= currUser.mandatoryOnlineOrdersCount %></strong> more online orders to unlock Cash on Delivery.
+                                            <i class="fa-solid fa-triangle-exclamation me-1"></i> <strong>Penalty Active:</strong> Since you have cancelled your orders continuously, you need to pay online first to receive this order. Complete <strong><%= _cu.mandatoryOnlineOrdersCount %></strong> more online orders to unlock Cash on Delivery.
                                         </div>
-                                    <% } else if (currUser && currUser.isPrepaidOnly) { %>
+                                    <% } else if (_cu.isPrepaidOnly) { %>
                                         <div class="alert alert-danger mt-3 p-2" style="font-size: 13px;">
                                             <i class="fa-solid fa-ban me-1"></i> <strong>Restricted Account:</strong> Due to past delivery issues, your account is restricted to Prepaid orders only.
                                         </div>
                                     <% } %>
                                     
-                                    <div class="d-grid gap-2 mt-4" data-penalized="<%= (currUser && currUser.mandatoryOnlineOrdersCount > 0) ? 'true' : 'false' %>" data-prepaidonly="<%= (currUser && currUser.isPrepaidOnly) ? 'true' : 'false' %>">
+                                    <div class="d-grid gap-2 mt-4" data-penalized="<%= (_cu.mandatoryOnlineOrdersCount > 0) ? 'true' : 'false' %>" data-prepaidonly="<%= _cu.isPrepaidOnly ? 'true' : 'false' %>">
                                         <div class="row g-2">
                                             <!-- COD / Pay at Shop -->
                                             <div class="col-12 col-sm-6 cod-btn-col">
@@ -841,14 +845,14 @@
                                             </div>
                                             <div class="modal-body">
                                                 <% 
-                                                    let allAddrs = [...(currUser.savedAddresses || [])];
-                                                    if (currUser.address && currUser.geometry && currUser.geometry.coordinates) {
-                                                        const exists = allAddrs.find(a => a.addressStr === currUser.address);
+                                                    let allAddrs = [...(_cu.savedAddresses || [])];
+                                                    if (_cu.address && _cu.geometry && _cu.geometry.coordinates) {
+                                                        const exists = allAddrs.find(a => a.addressStr === _cu.address);
                                                         if (!exists) {
                                                             allAddrs.unshift({
                                                                 label: 'Home',
-                                                                addressStr: currUser.address,
-                                                                geometry: currUser.geometry
+                                                                addressStr: _cu.address,
+                                                                geometry: _cu.geometry
                                                             });
                                                         }
                                                     }
@@ -1000,12 +1004,12 @@
                             updateCodVisibility(shopId, section.dataset.total);
 
                             // Load current user location if available
-                            <% if (currUser && currUser.geometry && currUser.geometry.coordinates) { %>
+                            <% if (_cu.geometry && _cu.geometry.coordinates) { %>
                                 if (!shopLocState[shopId]) {
                                     shopLocState[shopId] = {
-                                        lat: <%= currUser.geometry.coordinates[1] %>,
-                                        lng: <%= currUser.geometry.coordinates[0] %>,
-                                        address: `<%= currUser.address || '' %>`
+                                        lat: <%= _cu.geometry.coordinates[1] %>,
+                                        lng: <%= _cu.geometry.coordinates[0] %>,
+                                        address: `<%= _cu.address || '' %>`
                                     };
                                 }
                             <% } %>
@@ -1098,9 +1102,9 @@
                     addrModalEl.addEventListener('shown.bs.modal', () => {
                         let startLat = 24.1855;
                         let startLng = 86.3045;
-                        <% if (currUser && currUser.geometry && currUser.geometry.coordinates) { %>
-                            startLat = <%= currUser.geometry.coordinates[1] %>;
-                            startLng = <%= currUser.geometry.coordinates[0] %>;
+                        <% if (_cu.geometry && _cu.geometry.coordinates) { %>
+                            startLat = <%= _cu.geometry.coordinates[1] %>;
+                            startLng = <%= _cu.geometry.coordinates[0] %>;
                         <% } %>
                         initPickerMap(startLat, startLng);
                     });
@@ -1601,8 +1605,8 @@
                                         }
                                     },
                                     prefill: {
-                                        name: "<%= currUser.name %>",
-                                        contact: "<%= currUser.username %>"
+                                        name: "<%= _cu.name || '' %>",
+                                        contact: "<%= _cu.username || '' %>"
                                     },
                                     theme: { color: "#6366f1" }
                                 };

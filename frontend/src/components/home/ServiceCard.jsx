@@ -1,5 +1,6 @@
 import React from 'react';
 import { saveViewedService } from '../../utils/tracking';
+import HomeDeliveryBadge from '../HomeDeliveryBadge';
 
 const COLORS = {
     PRIMARY: '#1E3A8A',    // Deep Blue
@@ -131,6 +132,15 @@ const ServiceCard = ({ item }) => {
                     }}>
                         <i className="fa-solid fa-circle-check"></i> VERIFIED
                     </span>
+                )}
+
+                {/* Home Delivery Status Badge for Shops */}
+                {isShop && !(item.discount > 0) && (
+                    <HomeDeliveryBadge
+                        available={item.homeDeliveryAvailable !== false}
+                        variant="card"
+                        style={{ position: 'absolute', top: '10px', right: '10px', zIndex: 2 }}
+                    />
                 )}
 
                 {/* Savings Badge on Image - ONLY show percentage if discount exists */}

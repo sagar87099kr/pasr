@@ -125,6 +125,27 @@
             color: #92400e;
         }
 
+        .home-delivery-chip {
+            position: absolute;
+            top: 7px;
+            left: 7px;
+            z-index: 4;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            width: 26px;
+            height: 26px;
+            border-radius: 50%;
+            background: rgba(255, 255, 255, 0.96);
+            box-shadow: 0 2px 6px rgba(15, 23, 42, 0.16);
+        }
+        .home-delivery-chip.hd-yes {
+            border: 1.5px solid #86efac;
+        }
+        .home-delivery-chip.hd-no {
+            border: 1.5px solid #fca5a5;
+        }
+
         .owned-indicator {
             position: absolute;
             top: 0;
@@ -368,6 +389,21 @@
                         <% } %>
 
                         <div class="shop-list-img-side">
+                            <% const hdAvailable = shop.homeDeliveryAvailable !== false; %>
+                            <span class="home-delivery-chip <%= hdAvailable ? 'hd-yes' : 'hd-no' %>"
+                                title="<%= hdAvailable ? 'Home Delivery Available' : 'Home Delivery Not Available' %>">
+                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                                    <path d="M3 10.5L11 3.8C11.58 3.32 12.42 3.32 13 3.8L21 10.5" stroke="<%= hdAvailable ? '#16a34a' : '#dc2626' %>" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+                                    <path d="M5.5 9.5V19C5.5 19.83 6.17 20.5 7 20.5H13.5" stroke="<%= hdAvailable ? '#16a34a' : '#dc2626' %>" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+                                    <path d="M18.5 9.5V13" stroke="<%= hdAvailable ? '#16a34a' : '#dc2626' %>" stroke-width="2" stroke-linecap="round"/>
+                                    <circle cx="17.5" cy="17.5" r="5" fill="<%= hdAvailable ? '#16a34a' : '#dc2626' %>"/>
+                                    <% if (hdAvailable) { %>
+                                        <path d="M15.3 17.6L16.8 19.1L19.8 16" stroke="#ffffff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+                                    <% } else { %>
+                                        <path d="M15.7 15.7L19.3 19.3M19.3 15.7L15.7 19.3" stroke="#ffffff" stroke-width="1.9" stroke-linecap="round"/>
+                                    <% } %>
+                                </svg>
+                            </span>
                             <img src="<%= (shop.shopImage && shop.shopImage[0] && shop.shopImage[0].url) ? optimizeImage(shop.shopImage[0].url) : '/images/default-shop.png' %>"
                                 alt="<%= shop.shopName %>">
                         </div>

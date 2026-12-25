@@ -90,7 +90,23 @@ const shopSchema = new Schema({
     allowFreeDelivery: { type: Boolean, default: true }, // Admin controls whether shop participates in free delivery promos
     gstNumber: { type: String, default: "" },
     deliveryEnabled: { type: Boolean, default: false },
+    homeDeliveryAvailable: { type: Boolean, default: true }, // Owner toggle: Home Delivery Available / Not Available
     serviceAreaRadius: { type: Number, default: 10 },
+    homeDeliverySettings: {
+        useCustomPricing: { type: Boolean, default: false },
+        baseCharge: { type: Number, default: 20 },
+        baseKm: { type: Number, default: 2 },
+        extraPerKmCharge: { type: Number, default: 10 },
+        minOrderAmount: { type: Number, default: 0 },
+        freeDeliveryAbove: { type: Number, default: 0 },
+        rainModeEnabled: { type: Boolean, default: false },
+        rainFee: { type: Number, default: 15 },
+        lateNightFeeEnabled: { type: Boolean, default: false },
+        lateNightFee: { type: Number, default: 20 },
+        lateNightStartHour: { type: Number, default: 21 },
+        lateNightEndHour: { type: Number, default: 9 },
+        deliveryNote: { type: String, trim: true, default: "" }
+    },
     isFarmer: { type: Boolean, default: false },
     aiCatalogCredits: { type: Number, default: 5 },
     totalAiCatalogsGenerated: { type: Number, default: 0 },

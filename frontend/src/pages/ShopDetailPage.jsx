@@ -4,6 +4,7 @@ import {
     Share2, Plus, Trash2, X, ChevronLeft, ChevronRight, 
     ShoppingBag, Check, AlertCircle, Sparkles, Tag
 } from 'lucide-react';
+import HomeDeliveryBadge from '../components/HomeDeliveryBadge';
 
 const COLORS = {
     PRIMARY: '#1E3A8A',
@@ -513,6 +514,10 @@ export default function ShopDetailPage({ shopId, isLoggedIn, isOwner }) {
                                     Closed
                                 </span>
                             )}
+                            <HomeDeliveryBadge
+                                available={shop.homeDeliveryAvailable !== false}
+                                variant="profile"
+                            />
                         </div>
 
                         <h1 style={{

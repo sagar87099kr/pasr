@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import OffersSection from '../components/home/OffersSection';
 import ScratchModal from '../components/ScratchModal';
+import HomeDeliveryBadge from '../components/HomeDeliveryBadge';
 import { getRecentlyViewed, saveViewedService } from '../utils/tracking';
 
 const COLORS = {
@@ -1532,6 +1533,11 @@ function ShopCard({ shop }) {
         >
             <div style={{ position: 'relative', width: '100%', height: '90px', background: '#F1F5F9' }}>
                 <img src={imageUrl} alt={shop.shopName} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                <HomeDeliveryBadge
+                    available={shop.homeDeliveryAvailable !== false}
+                    variant="card"
+                    style={{ position: 'absolute', top: '6px', right: '6px', zIndex: 2 }}
+                />
                 <span style={{
                     position: 'absolute',
                     bottom: '6px',

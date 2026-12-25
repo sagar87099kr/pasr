@@ -108,9 +108,16 @@ module.exports.checkoutOrder = async (req, res, next) => {
             return res.status(400).json({ success: false, message: "No items found for this shop in your cart." });
         }
 
-        // Fetch Shop and validate operating status & hours
+        // Fetch Shop and validate operating status, hours, & home delivery toggle
         let shop = await Shop.findById(shopId).populate('bazaar');
         if (shop) {
+            if (deliveryType === 'HOME_DELIVERY' && shop.homeDeliveryAvailable === false) {
+                return res.status(400).json({
+                    success: false,
+                    code: "SHOP_HOME_DELIVERY_DISABLED",
+                    message: "Home delivery is currently not available for this shop. Please select Self Pickup."
+                });
+            }
             const isOwner = req.user && shop.owner && shop.owner.equals(req.user._id);
             if (!isOwner) {
                 if (!shop.isActive || shop.isHoliday) {
@@ -213,14 +220,10 @@ module.exports.checkoutOrder = async (req, res, next) => {
         } else {
             // HOME_DELIVERY: time, bazaar, location and distance logic
             
-            // 1. Time Restriction (9 AM to 9 PM IST for non-food; food orders allowed at night with night charge)
-            const now = new Date();
-            const istOffsetMs = 5.5 * 60 * 60 * 1000;
-            const nowIST = new Date(now.getTime() + istOffsetMs);
-            const istH = nowIST.getUTCHours();
+            // 1. Time Restriction (9 AM to 9 PM IST default; food or Late Night Fee shops allowed at night)
             const isVIPUser = Boolean(req.user && String(req.user.username) === '7979082525');
             
-            if (!deliveryPolicy.isFoodOrder && !isVIPUser && (istH < 9 || istH >= 21)) {
+            if (!deliveryPolicy.allowNightDelivery && !isVIPUser && deliveryPolicy.isNightHours) {
                 await revertInventoryUpdates(inventoryUpdates);
                 return res.status(400).json({ success: false, message: "Sorry we can deliver products only between 9 AM and 9 PM." });
             }
@@ -284,17 +287,12 @@ module.exports.checkoutOrder = async (req, res, next) => {
             // Treat 0 distance as minimum 0.1 km (shop and customer at same coordinates)
             if (distanceInKm === 0) distanceInKm = 0.1;
 
-            // Validate Distance based on time (IST)
-            const currentUtc = new Date();
-            const istOffset = 5.5 * 60 * 60 * 1000;
-            const istDate = new Date(currentUtc.getTime() + istOffset);
-            const istHour = istDate.getUTCHours();
-            
-            if (!deliveryPolicy.isFoodOrder && (istHour < 9 || istHour >= 21) && req.user && String(req.user.username) !== '7979082525') {
+            if (deliveryPolicy.shopSettings && deliveryPolicy.shopSettings.useCustomPricing && shop && shop.serviceAreaRadius > 0 && distanceInKm > shop.serviceAreaRadius) {
                 await revertInventoryUpdates(inventoryUpdates);
-                return res.status(400).json({ 
-                    success: false, 
-                    message: "Home Delivery is available from 9 AM to 9 PM. For orders outside these hours, please contact the shop owner directly." 
+                return res.status(400).json({
+                    success: false,
+                    code: "SHOP_DELIVERY_RADIUS_EXCEEDED",
+                    message: `Sorry, ${shop.shopName || 'this shop'} delivers within ${shop.serviceAreaRadius} km only (${distanceInKm.toFixed(1)} km away). Please select Self Pickup.`
                 });
             }
 
@@ -303,7 +301,8 @@ module.exports.checkoutOrder = async (req, res, next) => {
             try {
                 const pricing = calculateDeliveryPricing(distanceInKm, selectedDeliveryCharge || null, {
                     isFoodOrder: deliveryPolicy.isFoodOrder,
-                    isNightHours: deliveryPolicy.isNightHours
+                    isNightHours: deliveryPolicy.isNightHours,
+                    shopSettings: deliveryPolicy.shopSettings
                 });
                 deliveryCharge = pricing.customerCharge;
                 deliveryDistance = pricing.distance;
@@ -338,13 +337,17 @@ module.exports.checkoutOrder = async (req, res, next) => {
                 deliveryAddress = `Near ${cLoc[1].toFixed(4)}, ${cLoc[0].toFixed(4)}`;
             }
 
-            // Free Delivery Logic: Never available for food categories or quick/ice-cream items, and only within 5 km
+            // Free Delivery Logic:
+            // - PASR 1st-order promo applies only when allowPasrFirstOrderFree is true and within 5 km
+            // - Shop's own freeDeliveryAbove threshold applies across their configured radius
+            const isCustomShop = Boolean(deliveryPolicy.shopSettings && deliveryPolicy.shopSettings.useCustomPricing);
             const shopAllowsFreeDelivery = deliveryPolicy.allowFreeDelivery;
-            const isEligibleForOffers = distanceInKm <= 5.0 && shopAllowsFreeDelivery;
-            const effectiveIsFirstOrder = isEligibleForOffers && isFirstOrder;
+            const allowPasrFirstOrder = Boolean(deliveryPolicy.allowPasrFirstOrderFree) && distanceInKm <= 5.0;
+            const isEligibleForOffers = allowPasrFirstOrder || (isCustomShop && shopAllowsFreeDelivery) || (distanceInKm <= 5.0 && shopAllowsFreeDelivery);
+            const effectiveIsFirstOrder = allowPasrFirstOrder && isFirstOrder;
 
             let effectiveDeliveryCharge = deliveryCharge;
-            if (isEligibleForOffers && (isFirstOrder || (freeDeliveryThreshold && subtotalAmount >= freeDeliveryThreshold))) {
+            if (effectiveIsFirstOrder || (shopAllowsFreeDelivery && isEligibleForOffers && freeDeliveryThreshold && subtotalAmount >= freeDeliveryThreshold)) {
                 effectiveDeliveryCharge = 0;
                 grantFreeDelivery = effectiveIsFirstOrder; // Only track usage if they claimed the first order promo
             } else {
@@ -357,9 +360,8 @@ module.exports.checkoutOrder = async (req, res, next) => {
 
         let platformFee = 0;
         if (deliveryType === 'HOME_DELIVERY') {
-            const shopAllowsFreeDelivery = deliveryPolicy.allowFreeDelivery;
-            const isEligibleForOffers = distanceInKm <= 5.0 && shopAllowsFreeDelivery;
-            const effectiveIsFirstOrder = isEligibleForOffers && isFirstOrder;
+            const allowPasrFirstOrder = Boolean(deliveryPolicy.allowPasrFirstOrderFree) && distanceInKm <= 5.0;
+            const effectiveIsFirstOrder = allowPasrFirstOrder && isFirstOrder;
             platformFee = effectiveIsFirstOrder ? 0 : 5;
         }
 

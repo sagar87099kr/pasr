@@ -70,7 +70,23 @@
             </div>
             <div class="search-results-grid">
                 <% for (let shop of shops) { %>
-                    <a href="/shops/<%= shop._id %>" class="search-avatar-card">
+                    <% const hdAvailable = shop.homeDeliveryAvailable !== false; %>
+                    <a href="/shops/<%= shop._id %>" class="search-avatar-card" style="position: relative;">
+                        <span title="<%= hdAvailable ? 'Home Delivery Available' : 'Home Delivery Not Available' %>"
+                            aria-label="<%= hdAvailable ? 'Home Delivery Available' : 'Home Delivery Not Available' %>"
+                            style="position: absolute; top: 10px; right: 10px; z-index: 3; display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; border-radius: 50%; background: <%= hdAvailable ? '#dcfce7' : '#fee2e2' %>; border: 1.5px solid <%= hdAvailable ? '#86efac' : '#fca5a5' %>;">
+                            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                                <path d="M3 10.5L11 3.8C11.58 3.32 12.42 3.32 13 3.8L21 10.5" stroke="<%= hdAvailable ? '#16a34a' : '#dc2626' %>" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+                                <path d="M5.5 9.5V19C5.5 19.83 6.17 20.5 7 20.5H13.5" stroke="<%= hdAvailable ? '#16a34a' : '#dc2626' %>" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+                                <path d="M18.5 9.5V13" stroke="<%= hdAvailable ? '#16a34a' : '#dc2626' %>" stroke-width="2" stroke-linecap="round"/>
+                                <circle cx="17.5" cy="17.5" r="5" fill="<%= hdAvailable ? '#16a34a' : '#dc2626' %>"/>
+                                <% if (hdAvailable) { %>
+                                    <path d="M15.3 17.6L16.8 19.1L19.8 16" stroke="#ffffff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+                                <% } else { %>
+                                    <path d="M15.7 15.7L19.3 19.3M19.3 15.7L15.7 19.3" stroke="#ffffff" stroke-width="1.9" stroke-linecap="round"/>
+                                <% } %>
+                            </svg>
+                        </span>
                         <div class="avatar-circle-wrapper">
                             <% if(shop.shopImage && shop.shopImage.length> 0) { %>
                                 <img src="<%= typeof optimizeImage === 'function' ? optimizeImage(shop.shopImage[0].url) : shop.shopImage[0].url %>"

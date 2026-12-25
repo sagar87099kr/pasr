@@ -553,7 +553,7 @@ router.get("/api/search/suggestions", wrapAsync(async (req, res) => {
 
     let [providers, shops, products, items] = await Promise.all([
         Provider.find({ ...providerFilter, verified: true }).limit(3).select('company categories location'),
-        Shop.find({ ...shopFilter, verified: true }).sort({ isSponsored: -1 }).limit(3).select('shopName category location'),
+        Shop.find({ ...shopFilter, verified: true }).sort({ isSponsored: -1 }).limit(3).select('shopName category location homeDeliveryAvailable'),
         Product.find({ ...productFilter, verified: true }).limit(3).select('productName price location categories'),
         Item.find(itemFilter).populate({ path: "shop", match: { verified: true }, select: "shopName location" }).limit(5).select('name price img shop')
     ]);

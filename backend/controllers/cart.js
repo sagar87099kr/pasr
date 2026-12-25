@@ -234,21 +234,39 @@ module.exports.viewCart = async (req, res) => {
     const { isFoodShopCategory, isFoodOrderItem } = require("../utils/deliveryPricing");
     const mongoose = require("mongoose");
     const foodShopIdSet = new Set();
+    const homeDeliveryDisabledShopIdSet = new Set();
 
     try {
         const items = req.session.cart?.items || [];
         const uniqueShopIds = [...new Set(items.map(i => i.shopId).filter(id => id && mongoose.Types.ObjectId.isValid(String(id))))];
         if (uniqueShopIds.length > 0) {
-            const shops = await Shop.find({ _id: { $in: uniqueShopIds } }).select('category').lean();
+            const shops = await Shop.find({ _id: { $in: uniqueShopIds } }).select('category homeDeliveryAvailable homeDeliverySettings').lean();
             const catByShop = {};
-            shops.forEach(s => { catByShop[String(s._id)] = s.category || ''; });
+            const deliveryByShop = {};
+            const nightAllowedByShop = {};
+            shops.forEach(s => {
+                catByShop[String(s._id)] = s.category || '';
+                deliveryByShop[String(s._id)] = s.homeDeliveryAvailable !== false;
+                nightAllowedByShop[String(s._id)] = Boolean(
+                    s.homeDeliverySettings &&
+                    s.homeDeliverySettings.useCustomPricing &&
+                    s.homeDeliverySettings.lateNightFeeEnabled
+                );
+            });
             items.forEach(item => {
-                const sCat = item.shopCategory || catByShop[String(item.shopId)] || '';
+                const sid = String(item.shopId);
+                const sCat = item.shopCategory || catByShop[sid] || '';
                 if (!item.shopCategory && sCat) item.shopCategory = sCat;
                 const itemIsFood = Boolean(item.isFoodOrder) || isFoodShopCategory(sCat) || isFoodOrderItem(item);
                 item.isFoodOrder = itemIsFood;
-                if (itemIsFood && item.shopId) {
-                    foodShopIdSet.add(String(item.shopId));
+                const shopHomeDelivery = deliveryByShop[sid] !== false;
+                item.homeDeliveryAvailable = shopHomeDelivery;
+                item.allowNightDelivery = itemIsFood || Boolean(nightAllowedByShop[sid]);
+                if (!shopHomeDelivery && item.shopId) {
+                    homeDeliveryDisabledShopIdSet.add(sid);
+                }
+                if ((itemIsFood || nightAllowedByShop[sid]) && item.shopId) {
+                    foodShopIdSet.add(sid);
                 }
             });
         }
@@ -257,15 +275,16 @@ module.exports.viewCart = async (req, res) => {
     }
 
     const foodShopIds = [...foodShopIdSet];
+    const homeDeliveryDisabledShopIds = [...homeDeliveryDisabledShopIdSet];
 
     if (req.xhr || (req.headers.accept && req.headers.accept.includes('application/json'))) {
         const coins = req.user && req.user.coins ? req.user.coins : 0;
         const isPrepaidOnly = req.user ? req.user.isPrepaidOnly : false;
-        return res.json({ success: true, cart: req.session.cart, foodShopIds, coins: coins, isPrepaidOnly: isPrepaidOnly });
+        return res.json({ success: true, cart: req.session.cart, foodShopIds, homeDeliveryDisabledShopIds, coins: coins, isPrepaidOnly: isPrepaidOnly });
     }
     
     // Render an EJS page
-    res.render("pages/cart", { cart: req.session.cart, foodShopIds });
+    res.render("pages/cart", { cart: req.session.cart, foodShopIds, homeDeliveryDisabledShopIds, currUser: req.user || null });
 };
 
 // Remove item from cart
@@ -389,6 +408,14 @@ module.exports.calculateDeliveryFee = async (req, res, next) => {
         }
 
         let shop = await Shop.findById(shopId).populate('bazaar');
+        if (shop && shop.homeDeliveryAvailable === false) {
+            return res.status(400).json({
+                success: false,
+                code: "SHOP_HOME_DELIVERY_DISABLED",
+                homeDeliveryAvailable: false,
+                message: "Home delivery is currently not available for this shop. Please select Self Pickup."
+            });
+        }
         let sLoc;
 
         if (shop && shop.bazaar && shop.bazaar.geometry && shop.bazaar.geometry.coordinates) {
@@ -442,13 +469,17 @@ module.exports.calculateDeliveryFee = async (req, res, next) => {
             true
         );
 
-        // Time check (IST: 9 AM to 9 PM for non-food orders; food orders deliver 24x7 with night charge after 9 PM)
-        const currentUtc = new Date();
-        const istOffset = 5.5 * 60 * 60 * 1000;
-        const istDate = new Date(currentUtc.getTime() + istOffset);
-        const istHour = istDate.getUTCHours();
-        
-        if (!policy.isFoodOrder && (istHour < 9 || istHour >= 21) && req.user && String(req.user.username) !== '7979082525') {
+        if (policy.shopSettings && policy.shopSettings.useCustomPricing && shop && shop.serviceAreaRadius > 0 && distanceInKm > shop.serviceAreaRadius) {
+            return res.status(400).json({
+                success: false,
+                code: "SHOP_DELIVERY_RADIUS_EXCEEDED",
+                maxRadiusKm: shop.serviceAreaRadius,
+                message: `Sorry, ${shop.shopName || 'this shop'} delivers within ${shop.serviceAreaRadius} km only (${distanceInKm.toFixed(1)} km away). Please select Self Pickup.`
+            });
+        }
+
+        // Time check (IST: 9 AM to 9 PM default; food or shops with Late Night Fee enabled deliver at night too)
+        if (!policy.allowNightDelivery && policy.isNightHours && req.user && String(req.user.username) !== '7979082525') {
             return res.status(400).json({ 
                 success: false, 
                 message: `Home Delivery is available from 9 AM to 9 PM. For orders outside these hours, please contact the shop owner directly.` 
@@ -465,7 +496,8 @@ module.exports.calculateDeliveryFee = async (req, res, next) => {
 
         const pricing = calculateDeliveryPricing(distanceInKm, null, {
             isFoodOrder: policy.isFoodOrder,
-            isNightHours: policy.isNightHours
+            isNightHours: policy.isNightHours,
+            shopSettings: policy.shopSettings
         });
         
         let deliveryCharge = pricing.customerCharge;
@@ -477,16 +509,19 @@ module.exports.calculateDeliveryFee = async (req, res, next) => {
             if (!existing) isFirstOrder = true;
         }
 
-        // Offers (first order free delivery, threshold free delivery) are ONLY available within 5 km
-        // AND NEVER allowed for food categories or quick/ice-cream items
+        // Offers:
+        // - PASR 1st order free delivery only applies when allowPasrFirstOrderFree is true and distance <= 5 km
+        // - Shop's own freeDeliveryAbove threshold applies across their delivery radius when set
+        const isCustomShop = Boolean(policy.shopSettings && policy.shopSettings.useCustomPricing);
         const shopAllowsFreeDelivery = policy.allowFreeDelivery;
-        const isEligibleForOffers = distanceInKm <= 5.0 && shopAllowsFreeDelivery;
-        const effectiveIsFirstOrder = isEligibleForOffers && isFirstOrder;
+        const allowPasrFirstOrder = Boolean(policy.allowPasrFirstOrderFree) && distanceInKm <= 5.0;
+        const isEligibleForOffers = allowPasrFirstOrder || (isCustomShop && shopAllowsFreeDelivery) || (distanceInKm <= 5.0 && shopAllowsFreeDelivery);
+        const effectiveIsFirstOrder = allowPasrFirstOrder && isFirstOrder;
 
         let effectiveDeliveryCharge = deliveryCharge;
         const freeDeliveryThreshold = shopAllowsFreeDelivery ? pricing.freeDeliveryThreshold : null;
         
-        if (isEligibleForOffers && (isFirstOrder || (freeDeliveryThreshold && shopSubtotal >= freeDeliveryThreshold))) {
+        if (effectiveIsFirstOrder || (shopAllowsFreeDelivery && isEligibleForOffers && freeDeliveryThreshold && shopSubtotal >= freeDeliveryThreshold)) {
             effectiveDeliveryCharge = 0;
             customerChargeOptions = [0]; // Free delivery
         }
@@ -498,7 +533,11 @@ module.exports.calculateDeliveryFee = async (req, res, next) => {
             deliveryCharge,
             effectiveDeliveryCharge,
             ratePerKm: pricing.ratePerKm,
-            nightCharge: pricing.nightCharge,
+            distanceCharge: pricing.distanceCharge,
+            rainCharge: pricing.rainCharge || 0,
+            nightCharge: pricing.nightCharge || 0,
+            usingCustomPricing: pricing.usingCustomPricing || false,
+            deliveryNote: policy.shopSettings ? policy.shopSettings.deliveryNote : "",
             isFoodOrder: policy.isFoodOrder,
             isNightHours: policy.isNightHours,
             platformFee,
